@@ -301,7 +301,8 @@ async function handleWeb(req, res) {
       return json(res, 200, {
         config: cfg,
         topics,
-        count: topics.length,
+        count: cap.count,
+        total: topics.length,
         cap: cap.cap,
         atCap: cap.atCap,
         nearCap: cap.nearCap,

@@ -136,7 +136,7 @@ test('配置读写与默认值', () => {
 test('上限状态', () => {
   const fresh = mkdtempSync(join(tmpdir(), 'skillgarden-cap-'))
   writeConfig({ cap: 1, warn: 1 }, fresh)
-  writeTopic('a-topic', { description: 'a' }, GOOD_BODY, {}, fresh)
+  writeTopic('a-topic', { description: 'a' }, GOOD_BODY, { auto: true }, fresh)
   const state = capState(fresh)
   assert.equal(state.count, 1)
   assert.equal(state.atCap, true)
@@ -391,6 +391,22 @@ test('HTTP 路由：state / topic / trash / restore / config', async () => {
   } finally {
     if (prev === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = prev
+    rmSync(sandbox, { recursive: true, force: true })
+  }
+})
+
+
+test('手写的 skill 不占 30 个名额', () => {
+  const sandbox = mkdtempSync(join(tmpdir(), 'skillforge-cap2-'))
+  try {
+    writeTopic('garden-one', { description: 'h' }, GOOD_BODY, { auto: true }, sandbox)
+    mkdirSync(join(sandbox, 'skills', 'hand-written'), { recursive: true })
+    writeFileSync(join(sandbox, 'skills', 'hand-written', 'SKILL.md'), stringifyFrontmatter({ name: 'hand-written', description: '手写' }, GOOD_BODY), 'utf8')
+    assert.equal(listTopics(sandbox).length, 2)
+    assert.equal(capState(sandbox).count, 1)
+    writeTopic('hand-written', { description: '手写改' }, GOOD_BODY, { auto: true }, sandbox)
+    assert.equal(capState(sandbox).count, 1, '并入手写 skill 不能把它变成花园的')
+  } finally {
     rmSync(sandbox, { recursive: true, force: true })
   }
 })

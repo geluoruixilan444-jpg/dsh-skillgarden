@@ -233,7 +233,7 @@ window.__ModuleLoader__.load({
                     'div',
                     { style: { display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' } },
                     h('span', { style: S.name }, t.slug),
-                    t.auto ? h('span', { style: { ...S.chip, opacity: 0.8 } }, '花园写入') : null,
+                    h('span', { style: { ...S.chip, opacity: 0.8 } }, t.auto ? '花园写入' : '手写'),
                     h('span', { style: { opacity: 0.45, fontSize: '11px' } }, Math.round((t.bytes || 0) / 102.4) / 10 + ' KB · ' + ago(t.updatedAt)),
                     h('button', { style: S.btn, onClick: function () { openTopic(t.slug) } }, openSlug === t.slug ? '收起' : '看全文'),
                   ),

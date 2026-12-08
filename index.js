@@ -19,13 +19,6 @@ import {
   capState, isValidSlug, paths, listTrash, restoreTopic, recentLog,
 } from './lib/store.js'
 
-// 宿主里一定有 @deepseek-ai/dsh-tools；独立跑测试时没有，identity 也够用（它只是补齐类型）。
-let defineTool = (tool) => tool
-try {
-  const mod = await import('@deepseek-ai/dsh-tools')
-  if (mod && typeof mod.defineTool === 'function') defineTool = mod.defineTool
-} catch { /* 无宿主包 */ }
-
 export const name = 'dsh-skillgarden'
 export const inject = ['tools']
 
@@ -34,8 +27,22 @@ export const ROUTE = '/dsh-skillgarden'
 const signals = createSignalTracker()
 let lastAgent = null
 
-function text(value) {
+function text() {
   return { schema: { type: 'json' }, render: (_args, v) => [{ type: 'text', text: v.message }] }
+}
+
+// 参数表：宿主 tools.register 收的是 JSON Schema。
+function params(spec) {
+  const properties = {}
+  const required = []
+  for (const key of Object.keys(spec || {})) {
+    const value = Object.assign({}, spec[key])
+    if (value.required === true) { required.push(key); delete value.required }
+    properties[key] = value
+  }
+  const schema = { type: 'object', properties }
+  if (required.length) schema.required = required
+  return schema
 }
 
 export function apply(ctx) {
@@ -101,10 +108,10 @@ export function apply(ctx) {
     run()
   }
 
-  register('skillgarden_topics', () => defineTool({
+  register('skillgarden_topics', () => ({
     name: 'skillgarden_topics',
     description: '列出已有的主题 skill（技能花园管的那些），带主题名、一句话说明、更新时间和大小。提议固化经验之前先用它看有没有现成主题可以并入——绝大多数情况应该并进已有主题，而不是新建。',
-    parameters: {},
+    parameters: { type: 'object', properties: {} },
     output: text(),
     execute() {
       const topics = listTopics()
@@ -122,12 +129,12 @@ export function apply(ctx) {
     },
   }))
 
-  register('skillgarden_open', () => defineTool({
+  register('skillgarden_open', () => ({
     name: 'skillgarden_open',
     description: '读一个主题 skill 的全文（frontmatter + 正文）。要并入新经验前必须先读，否则合并校验会挡住你——旧硬事实不能凭空消失。',
-    parameters: {
+    parameters: params({
       slug: { type: 'string', description: '主题名，例如 video-watching' },
-    },
+    }),
     output: text(),
     execute(args) {
       const slug = String((args && args.slug) || '').trim()
@@ -144,17 +151,17 @@ export function apply(ctx) {
     },
   }))
 
-  register('skillgarden_save', () => defineTool({
+  register('skillgarden_save', () => ({
     name: 'skillgarden_save',
     description: '把一个主题 skill 的正文写回磁盘（新建或合并）。只传 body，frontmatter 由插件补。会做三道闸：强制模板（必须有 ## 硬事实 和 ## 步骤）、合并校验（旧硬事实要么还在，要么列进 dropped 说明为什么删）、凭证扫描（命中 token/密码/内网地址直接拒写）。写之前必须先问过用户。',
-    parameters: {
+    parameters: params({
       slug: { type: 'string', description: '主题名（a-z0-9-）；新建时就是新名字' },
       description: { type: 'string', description: '一句话说明：什么任务该加载这个 skill' },
       whenToUse: { type: 'string', description: '更具体的触发条件' },
       body: { type: 'string', description: '完整正文 markdown，以 # 标题开头' },
       dropped: { type: 'string', description: '可选。要删掉的旧硬事实，用 | 分隔；每条必须说明理由，否则合并校验不放行' },
       create: { type: 'boolean', description: '可选。新建主题时传 true（会检查 30 个上限）' },
-    },
+    }),
     output: text(),
     execute(args) {
       const slug = String((args && args.slug) || '').trim()
@@ -219,12 +226,12 @@ export function apply(ctx) {
     },
   }))
 
-  register('skillgarden_remove', () => defineTool({
+  register('skillgarden_remove', () => ({
     name: 'skillgarden_remove',
     description: '把一个主题 skill 移进回收站（不真删，文件改名到 ~/.dsh/skillgarden/trash）。只在用户明确说删的时候用；到了上限要腾位置也走这个。',
-    parameters: {
+    parameters: params({
       slug: { type: 'string', description: '要移除的主题名' },
-    },
+    }),
     output: text(),
     execute(args) {
       const slug = String((args && args.slug) || '').trim()

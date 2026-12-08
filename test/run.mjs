@@ -326,6 +326,73 @@ test('日志倒序返回，坏行跳过', () => {
   }
 })
 
+
+test('HTTP 路由：state / topic / trash / restore / config', async () => {
+  const sandbox = mkdtempSync(join(tmpdir(), 'skillforge-route-'))
+  const prev = process.env.DSH_HOME
+  process.env.DSH_HOME = sandbox
+  try {
+    writeTopic('route-topic', { description: '路由测试' }, GOOD_BODY, { auto: true }, sandbox)
+    let handler = null
+    const fake = {
+      logger: { warn() {}, error() {} },
+      on() {},
+      inject(_names, fn) { fn() },
+      effect(fn) { return fn() },
+      tools: { register() {} },
+      webServer: { register(route) { handler = route.handler } },
+    }
+    apply(fake)
+    assert.equal(typeof handler, 'function')
+
+    const call = async (url, method, body) => {
+      const req = {
+        url, method,
+        headers: { host: '127.0.0.1:57312', origin: 'http://127.0.0.1:57312' },
+        async *[Symbol.asyncIterator]() { if (body) yield Buffer.from(body, 'utf8') },
+      }
+      const res = { status: 0, payload: '', writeHead(s) { this.status = s }, end(t) { this.payload = String(t) } }
+      await handler(req, res)
+      return { status: res.status, json: res.payload ? JSON.parse(res.payload) : null }
+    }
+
+    const state = await call('/dsh-skillgarden/state.json', 'GET')
+    assert.equal(state.status, 200)
+    assert.equal(state.json.count, 1)
+    assert.ok(Array.isArray(state.json.trash))
+    assert.ok(Array.isArray(state.json.log))
+
+    const topic = await call('/dsh-skillgarden/topic.json?slug=route-topic', 'GET')
+    assert.equal(topic.status, 200)
+    assert.ok(topic.json.text.includes('硬事实'))
+
+    const missing = await call('/dsh-skillgarden/topic.json?slug=nope', 'GET')
+    assert.equal(missing.status, 404)
+
+    const cfg = await call('/dsh-skillgarden/config', 'POST', JSON.stringify({ enabled: false, blocked: ['route-topic'] }))
+    assert.equal(cfg.status, 200)
+    assert.equal(cfg.json.config.enabled, false)
+
+    const gone = removeTopic('route-topic', sandbox)
+    const file = gone.trash.split(/[\\/]/).pop()
+    const trash = await call('/dsh-skillgarden/trash.json', 'GET')
+    assert.equal(trash.json.trash.length, 1)
+    const restored = await call('/dsh-skillgarden/restore', 'POST', JSON.stringify({ file }))
+    assert.equal(restored.status, 200)
+    assert.equal(readTopic('route-topic', sandbox) !== null, true)
+
+    const crossSite = await handler(
+      { url: '/dsh-skillgarden/state.json', method: 'GET', headers: { host: '127.0.0.1:1', origin: 'https://evil.example' } },
+      { status: 0, payload: '', writeHead(s) { this.status = s }, end(t) { this.payload = String(t) } },
+    ).then(() => 'ok')
+    assert.equal(crossSite, 'ok')
+  } finally {
+    if (prev === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = prev
+    rmSync(sandbox, { recursive: true, force: true })
+  }
+})
+
 rmSync(home, { recursive: true, force: true })
 
 if (failures.length) {

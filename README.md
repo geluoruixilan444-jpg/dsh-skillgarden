@@ -1,4 +1,4 @@
-# dsh-skillforge · 技能工坊
+# dsh-skillgarden · 技能花园
 
 DeepSeek Harness 的插件：**当一次任务换了条路才跑通，把那条经验并进对应的主题 skill，写盘前先问你。**
 
@@ -21,40 +21,40 @@ DeepSeek Harness 的插件：**当一次任务换了条路才跑通，把那条�
 ## 上限
 
 30 个主题。到 24 个开始提示"能并就别新建"，到 30 个**拦住新建**——只能并入已有主题，或者先删一个。
-删是移进 `~/.dsh/skillforge/trash/`，不是真删。
+删是移进 `~/.dsh/skillgarden/trash/`，不是真删。
 
 ## 屏蔽名单
 
-设置页 →「技能工坊」→ 屏蔽名单。列进去的主题，以后遇到同类经验不再问你。
+设置页 →「技能花园」→ 屏蔽名单。列进去的主题，以后遇到同类经验不再问你。
 
 ## 装
 
 ```
-dsh plugin --profile desktop add dsh-skillforge
+dsh plugin --profile desktop add dsh-skillgarden
 ```
 
-设置页左侧出现「技能工坊」。卸载：`dsh plugin --profile desktop remove dsh-skillforge`。
+设置页左侧出现「技能花园」。卸载：`dsh plugin --profile desktop remove dsh-skillgarden`。
 
 ## 文件落在哪
 
 | 路径 | 是什么 |
 | --- | --- |
 | `~/.dsh/skills/<主题>/SKILL.md` | 主题 skill 本体（用户级，所有项目可用） |
-| `~/.dsh/skillforge/config.json` | 开关、屏蔽名单、上限 |
-| `~/.dsh/skillforge/manifest.json` | 哪些主题是工坊写的、创建/更新时间 |
-| `~/.dsh/skillforge/log.jsonl` | 每次写入/删除一行 |
-| `~/.dsh/skillforge/trash/` | 删掉的（改名保存，可捞回） |
+| `~/.dsh/skillgarden/config.json` | 开关、屏蔽名单、上限 |
+| `~/.dsh/skillgarden/manifest.json` | 哪些主题是花园写的、创建/更新时间 |
+| `~/.dsh/skillgarden/log.jsonl` | 每次写入/删除一行 |
+| `~/.dsh/skillgarden/trash/` | 删掉的（改名保存，可捞回） |
 
 ## 工具
 
 | 工具 | 干什么 |
 | --- | --- |
-| `skillforge_topics` | 列出主题，先看有没有能并入的 |
-| `skillforge_open` | 读全文，合并前必读 |
-| `skillforge_save` | 写回（新建或合并），过三道闸 |
-| `skillforge_remove` | 移进回收站 |
+| `skillgarden_topics` | 列出主题，先看有没有能并入的 |
+| `skillgarden_open` | 读全文，合并前必读 |
+| `skillgarden_save` | 写回（新建或合并），过三道闸 |
+| `skillgarden_remove` | 移进回收站 |
 
-配套：**dsh-skilldex** 把全机 skill 列成图鉴，工坊写进来的主题也在里面。
+配套：**dsh-skilldex** 把全机 skill 列成图鉴，花园写进来的主题也在里面。
 
 ## 许可
 

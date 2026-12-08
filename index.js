@@ -1,5 +1,5 @@
 /**
- * dsh-skillforge — 技能工坊。
+ * dsh-skillgarden — 技能花园。
  *
  * 解决的事：一次任务里 A 路线失败、换成 B 才跑通，这条经验现在只有两个去处——
  * 塞进 MEMORY.md（短事实，每轮占 token）或者丢掉。这里给它第三个去处：
@@ -8,7 +8,7 @@
  * 三个口子都来自宿主，不改内核：
  *   tools/post-execute     —— 记录"失败后换工具成功"的信号
  *   system-prompt/assemble —— 有信号时注入一段提醒（没信号完全不注入）
- *   ctx.tools.register     —— 给模型 skillforge_topics / open / save / remove
+ *   ctx.tools.register     —— 给模型 skillgarden_topics / open / save / remove
  */
 import { createSignalTracker } from './lib/detect.js'
 import { nudgeText, SECTION_NAME, SECTION_ORDER } from './lib/prompt.js'
@@ -26,10 +26,10 @@ try {
   if (mod && typeof mod.defineTool === 'function') defineTool = mod.defineTool
 } catch { /* 无宿主包 */ }
 
-export const name = 'dsh-skillforge'
+export const name = 'dsh-skillgarden'
 export const inject = ['tools']
 
-export const ROUTE = '/dsh-skillforge'
+export const ROUTE = '/dsh-skillgarden'
 
 const signals = createSignalTracker()
 let lastAgent = null
@@ -49,7 +49,7 @@ export function apply(ctx) {
       if (exec.parent !== undefined) return decision
       signals.record(exec.agent, String(exec.name), result && result.isError === true)
     } catch (error) {
-      logger.warn('[dsh-skillforge] 信号记录失败: ' + (error && error.message))
+      logger.warn('[dsh-skillgarden] 信号记录失败: ' + (error && error.message))
     }
     return decision
   })
@@ -82,7 +82,7 @@ export function apply(ctx) {
         }),
       })
     } catch (error) {
-      logger.warn('[dsh-skillforge] 提示注入失败: ' + (error && error.message))
+      logger.warn('[dsh-skillgarden] 提示注入失败: ' + (error && error.message))
     }
     return assembled
   })
@@ -92,7 +92,7 @@ export function apply(ctx) {
     const run = () => {
       try { ctx.tools.register(factory()) } catch (error) {
         if (/duplicate/i.test(String(error && error.message))) return
-        logger.error('[dsh-skillforge] ' + label + ' 注册失败: ' + (error && error.message))
+        logger.error('[dsh-skillgarden] ' + label + ' 注册失败: ' + (error && error.message))
       }
     }
     if (typeof ctx.inject === 'function') {
@@ -101,9 +101,9 @@ export function apply(ctx) {
     run()
   }
 
-  register('skillforge_topics', () => defineTool({
-    name: 'skillforge_topics',
-    description: '列出已有的主题 skill（技能工坊管的那些），带主题名、一句话说明、更新时间和大小。提议固化经验之前先用它看有没有现成主题可以并入——绝大多数情况应该并进已有主题，而不是新建。',
+  register('skillgarden_topics', () => defineTool({
+    name: 'skillgarden_topics',
+    description: '列出已有的主题 skill（技能花园管的那些），带主题名、一句话说明、更新时间和大小。提议固化经验之前先用它看有没有现成主题可以并入——绝大多数情况应该并进已有主题，而不是新建。',
     parameters: {},
     output: text(),
     execute() {
@@ -122,8 +122,8 @@ export function apply(ctx) {
     },
   }))
 
-  register('skillforge_open', () => defineTool({
-    name: 'skillforge_open',
+  register('skillgarden_open', () => defineTool({
+    name: 'skillgarden_open',
     description: '读一个主题 skill 的全文（frontmatter + 正文）。要并入新经验前必须先读，否则合并校验会挡住你——旧硬事实不能凭空消失。',
     parameters: {
       slug: { type: 'string', description: '主题名，例如 video-watching' },
@@ -132,7 +132,7 @@ export function apply(ctx) {
     execute(args) {
       const slug = String((args && args.slug) || '').trim()
       const topic = readTopic(slug)
-      if (!topic) return { message: '没有这个主题：' + slug + '。用 skillforge_topics 看已有的。', found: false }
+      if (!topic) return { message: '没有这个主题：' + slug + '。用 skillgarden_topics 看已有的。', found: false }
       return {
         message: '【' + slug + '】\n' + topic.text,
         found: true,
@@ -144,8 +144,8 @@ export function apply(ctx) {
     },
   }))
 
-  register('skillforge_save', () => defineTool({
-    name: 'skillforge_save',
+  register('skillgarden_save', () => defineTool({
+    name: 'skillgarden_save',
     description: '把一个主题 skill 的正文写回磁盘（新建或合并）。只传 body，frontmatter 由插件补。会做三道闸：强制模板（必须有 ## 硬事实 和 ## 步骤）、合并校验（旧硬事实要么还在，要么列进 dropped 说明为什么删）、凭证扫描（命中 token/密码/内网地址直接拒写）。写之前必须先问过用户。',
     parameters: {
       slug: { type: 'string', description: '主题名（a-z0-9-）；新建时就是新名字' },
@@ -169,7 +169,7 @@ export function apply(ctx) {
         if (cap.atCap) {
           const listing = listTopics().map((t) => t.slug).join('、') || '(空)'
           return {
-            message: '已经有 ' + cap.count + ' 个主题，到上限 ' + cap.cap + ' 了：这次只能并入已有主题，或者先让用户挑一个删掉（skillforge_remove）。现有主题：' + listing,
+            message: '已经有 ' + cap.count + ' 个主题，到上限 ' + cap.cap + ' 了：这次只能并入已有主题，或者先让用户挑一个删掉（skillgarden_remove）。现有主题：' + listing,
             ok: false,
             atCap: true,
             topics: listTopics(),
@@ -219,9 +219,9 @@ export function apply(ctx) {
     },
   }))
 
-  register('skillforge_remove', () => defineTool({
-    name: 'skillforge_remove',
-    description: '把一个主题 skill 移进回收站（不真删，文件改名到 ~/.dsh/skillforge/trash）。只在用户明确说删的时候用；到了上限要腾位置也走这个。',
+  register('skillgarden_remove', () => defineTool({
+    name: 'skillgarden_remove',
+    description: '把一个主题 skill 移进回收站（不真删，文件改名到 ~/.dsh/skillgarden/trash）。只在用户明确说删的时候用；到了上限要腾位置也走这个。',
     parameters: {
       slug: { type: 'string', description: '要移除的主题名' },
     },
@@ -243,7 +243,7 @@ export function apply(ctx) {
         ctx.effect(() => webServer.register({ kind: 'prefix', path: ROUTE, handler: handleWeb }))
       } catch (error) {
         if (!/duplicate/i.test(String(error && error.message))) {
-          logger.warn('[dsh-skillforge] 路由注册失败: ' + (error && error.message))
+          logger.warn('[dsh-skillgarden] 路由注册失败: ' + (error && error.message))
         }
       }
     }

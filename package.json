@@ -1,7 +1,7 @@
 {
-  "name": "dsh-skillforge",
+  "name": "dsh-skillgarden",
   "version": "0.1.0",
-  "description": "DeepSeek Harness 的技能工坊：一次任务换了路线才跑通时，把那条经验并进对应的主题 skill（而不是每次存一个新文件），写盘前先问你保不保留。A topic-skill forge for DeepSeek Harness: fold hard-won route changes into growing topic skills, with a merge guard and a credential scan.",
+  "description": "DeepSeek Harness 的技能花园：一次任务换了路线才跑通时，把那条经验并进对应的主题 skill（而不是每次存一个新文件），写盘前先问你保不保留。A topic-skill garden for DeepSeek Harness: fold hard-won route changes into growing topic skills, with a merge guard and a credential scan.",
   "type": "module",
   "main": "index.js",
   "exports": {
@@ -22,11 +22,11 @@
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/geluoruixilan444-jpg/dsh-skillforge.git"
+    "url": "git+https://github.com/geluoruixilan444-jpg/dsh-skillgarden.git"
   },
-  "homepage": "https://github.com/geluoruixilan444-jpg/dsh-skillforge",
+  "homepage": "https://github.com/geluoruixilan444-jpg/dsh-skillgarden",
   "bugs": {
-    "url": "https://github.com/geluoruixilan444-jpg/dsh-skillforge/issues"
+    "url": "https://github.com/geluoruixilan444-jpg/dsh-skillgarden/issues"
   },
   "dsh": {
     "bundle": {

@@ -100,7 +100,7 @@ test('干净正文放行', () => {
 })
 
 // ---------- store ----------
-const home = mkdtempSync(join(tmpdir(), 'skillforge-'))
+const home = mkdtempSync(join(tmpdir(), 'skillgarden-'))
 test('写入 / 读取 / 列举', () => {
   writeTopic('video-watching', { description: '看视频', whenToUse: '要判断画面' }, GOOD_BODY, { auto: true }, home)
   const topic = readTopic('video-watching', home)
@@ -129,11 +129,11 @@ test('配置读写与默认值', () => {
   const next = writeConfig({ enabled: false, blocked: ['video-watching'] }, home)
   assert.equal(next.enabled, false)
   assert.deepEqual(readConfig(home).blocked, ['video-watching'])
-  assert.equal(existsSync(join(home, 'skillforge', 'config.json')), true)
+  assert.equal(existsSync(join(home, 'skillgarden', 'config.json')), true)
 })
 
 test('上限状态', () => {
-  const fresh = mkdtempSync(join(tmpdir(), 'skillforge-cap-'))
+  const fresh = mkdtempSync(join(tmpdir(), 'skillgarden-cap-'))
   writeConfig({ cap: 1, warn: 1 }, fresh)
   writeTopic('a-topic', { description: 'a' }, GOOD_BODY, {}, fresh)
   const state = capState(fresh)
@@ -194,7 +194,7 @@ test('apply 注册四个工具和两个钩子', () => {
     tools: { register(tool) { tools.push(tool.name) } },
   }
   apply(fake)
-  assert.deepEqual(tools.sort(), ['skillforge_open', 'skillforge_remove', 'skillforge_save', 'skillforge_topics'])
+  assert.deepEqual(tools.sort(), ['skillgarden_open', 'skillgarden_remove', 'skillgarden_save', 'skillgarden_topics'])
   assert.ok(hooks.includes('tools/post-execute'))
   assert.ok(hooks.includes('system-prompt/assemble'))
 })
@@ -207,7 +207,7 @@ test('含冒号的说明会被引号包住', () => {
 
 // ---------- 工具级联调（真的走 apply 注册出来的 execute） ----------
 test('execute 级：拒 token、能存、合并拦丢事实', () => {
-  const sandbox = mkdtempSync(join(tmpdir(), 'skillforge-exec-'))
+  const sandbox = mkdtempSync(join(tmpdir(), 'skillgarden-exec-'))
   const prevHome = process.env.DSH_HOME
   process.env.DSH_HOME = sandbox
   try {
@@ -220,7 +220,7 @@ test('execute 级：拒 token、能存、合并拦丢事实', () => {
       tools: { register(tool) { tools[tool.name] = tool } },
     }
     apply(fake)
-    const save = tools.skillforge_save
+    const save = tools.skillgarden_save
 
     const dirty = save.execute({
       slug: 'video-watching', create: true, description: '看视频',
@@ -242,10 +242,10 @@ test('execute 级：拒 token、能存、合并拦丢事实', () => {
       body: GOOD_BODY + '\n- **B 站要 cookie** —— 症状：未登录只给 6 分钟试看。\n',
     })
     assert.equal(merged.ok, true)
-    assert.equal(tools.skillforge_open.execute({ slug: 'video-watching' }).found, true)
-    assert.equal(tools.skillforge_topics.execute().count, 1)
-    assert.equal(tools.skillforge_remove.execute({ slug: 'video-watching' }).ok, true)
-    assert.equal(tools.skillforge_topics.execute().count, 0)
+    assert.equal(tools.skillgarden_open.execute({ slug: 'video-watching' }).found, true)
+    assert.equal(tools.skillgarden_topics.execute().count, 1)
+    assert.equal(tools.skillgarden_remove.execute({ slug: 'video-watching' }).ok, true)
+    assert.equal(tools.skillgarden_topics.execute().count, 0)
   } finally {
     if (prevHome === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = prevHome

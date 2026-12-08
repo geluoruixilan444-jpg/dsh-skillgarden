@@ -1,23 +1,23 @@
 /**
- * dsh-skillforge —— 客户端那一半：设置页里的『技能工坊』卡片。
+ * dsh-skillgarden —— 客户端那一半：设置页里的『技能花园』卡片。
  *
  * 只做三件事：开关提示、管理屏蔽名单、看主题清单和用了多少格。
- * 数据全部来自宿主只读接口 GET /dsh-skillforge/state.json，写只走 POST /dsh-skillforge/config。
+ * 数据全部来自宿主只读接口 GET /dsh-skillgarden/state.json，写只走 POST /dsh-skillgarden/config。
  * 格式与 DSH 内置客户端插件一致：__ModuleLoader__ 懒 CJS，无构建步骤。
  * 铁律：这里任何一步失败都只影响这张卡片，不能把设置页搞崩。
  */
 window.__ModuleLoader__.load({
-  id: 'dsh-skillforge',
+  id: 'dsh-skillgarden',
   factory: (require) => {
     var module = { exports: {} }
     var exports = module.exports
     var React = require('react')
     var h = React.createElement
 
-    window.__DSH_SKILLFORGE_CLIENT__ = 'v1'
+    window.__DSH_SKILLGARDEN_CLIENT__ = 'v1'
 
-    var STATE_URL = '/dsh-skillforge/state.json'
-    var CONFIG_URL = '/dsh-skillforge/config'
+    var STATE_URL = '/dsh-skillgarden/state.json'
+    var CONFIG_URL = '/dsh-skillgarden/config'
 
     var S = {
       wrap: { padding: '20px 24px', fontSize: '13px', lineHeight: 1.6 },
@@ -115,7 +115,7 @@ window.__ModuleLoader__.load({
         h(
           'div',
           { style: S.head },
-          h('span', { style: S.title }, '技能工坊'),
+          h('span', { style: S.title }, '技能花园'),
           h('span', { style: { opacity: 0.5 } }, count + ' / ' + cap + ' 个主题'),
         ),
         h('div', { style: S.hint }, '踩过坑才跑通的经验，并进对应的主题 skill 里；写盘前会先问你。'),
@@ -217,7 +217,7 @@ window.__ModuleLoader__.load({
                     'div',
                     { style: { display: 'flex', gap: '8px', alignItems: 'center' } },
                     h('span', { style: S.name }, t.slug),
-                    t.auto ? h('span', { style: { ...S.chip, opacity: 0.8 } }, '工坊写入') : null,
+                    t.auto ? h('span', { style: { ...S.chip, opacity: 0.8 } }, '花园写入') : null,
                     h('span', { style: { opacity: 0.45, fontSize: '11px' } }, Math.round((t.bytes || 0) / 102.4) / 10 + ' KB'),
                   ),
                   h('div', { style: S.desc }, t.description || '(没有说明)'),
@@ -228,23 +228,23 @@ window.__ModuleLoader__.load({
     }
 
     function apply(ctx) {
-      window.__DSH_SKILLFORGE_APPLY__ = true
+      window.__DSH_SKILLGARDEN_APPLY__ = true
       ctx.slots.inject('settings.section', function () {
-        window.__DSH_SKILLFORGE_SLOT__ = true
+        window.__DSH_SKILLGARDEN_SLOT__ = true
         try {
           return ctx.slots.register(
             {
               name: 'settings.section',
-              id: 'skillforge',
+              id: 'skillgarden',
               order: 27,
               label: function () {
-                return '技能工坊'
+                return '技能花园'
               },
             },
             SettingsPage,
           )
         } catch (error) {
-          window.__DSH_SKILLFORGE_ERR__ = String((error && error.message) || error)
+          window.__DSH_SKILLGARDEN_ERR__ = String((error && error.message) || error)
           throw error
         }
       })

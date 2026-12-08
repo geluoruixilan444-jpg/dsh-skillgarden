@@ -1,4 +1,4 @@
-# dsh-skillforge
+# dsh-skillgarden
 
 A DeepSeek Harness plugin: **when a task only worked after switching routes (A failed, B succeeded), fold that lesson into the matching topic skill — and ask you before writing.**
 

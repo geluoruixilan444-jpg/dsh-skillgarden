@@ -1,0 +1,5 @@
+# dsh-skillforge 的 bundle patch 层。
+# name 必须与包名一字不差，否则 loader 只 warn 然后跳过（表现为"装了没生效也不报错"）。
+- insert:
+    - id: dsh-skillforge
+      name: dsh-skillforge

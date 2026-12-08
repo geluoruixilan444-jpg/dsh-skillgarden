@@ -1,0 +1,263 @@
+import { strict as assert } from 'node:assert'
+import { mkdtempSync, rmSync, existsSync, readFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+import { parseFrontmatter, stringifyFrontmatter, validateBody, checkMerge, factsOf, factKey } from '../lib/template.js'
+import { scanSecrets } from '../lib/secrets.js'
+import { readConfig, writeConfig, listTopics, readTopic, writeTopic, removeTopic, capState } from '../lib/store.js'
+import { createSignalTracker } from '../lib/detect.js'
+import { nudgeText } from '../lib/prompt.js'
+import { apply } from '../index.js'
+
+let passed = 0
+const failures = []
+function test(name, fn) {
+  try { fn(); passed++ } catch (error) { failures.push(name + ': ' + error.message) }
+}
+
+const GOOD_BODY = [
+  '# 视频观看方式',
+  '',
+  '## 硬事实',
+  '- **网页版要登录** —— 症状：播放器永远停在「视频数据加载中」。',
+  '- **抓不到 mp4** —— 症状：HTML 里搜不到 mp4，只有 72KB 的壳。',
+  '',
+  '## 步骤',
+  '1. 先解析短链拿 video id。',
+  '',
+  '## 已废弃',
+  '- 直接 fetch 页面拿 mp4：症状是永远拿到壳。',
+].join('\n')
+
+// ---------- template ----------
+test('frontmatter 往返', () => {
+  const text = stringifyFrontmatter({ name: 'video-watching', description: '看视频', whenToUse: '要判断画面时' }, GOOD_BODY)
+  const parsed = parseFrontmatter(text)
+  assert.equal(parsed.data.name, 'video-watching')
+  assert.equal(parsed.data.whenToUse, '要判断画面时')
+  assert.ok(parsed.body.startsWith('# 视频观看方式'))
+})
+
+test('硬事实抽取与锚点', () => {
+  const facts = factsOf(GOOD_BODY)
+  assert.equal(facts.length, 2)
+  assert.equal(factKey(facts[0]), '网页版要登录')
+})
+
+test('模板缺节要拒', () => {
+  const r = validateBody('# X\n\n## 步骤\n1. 做\n')
+  assert.equal(r.ok, false)
+  assert.ok(r.errors.some((e) => e.includes('硬事实')))
+})
+
+test('硬事实不写症状只警告', () => {
+  const r = validateBody('# X\n\n## 硬事实\n- 要登录\n\n## 步骤\n1. 做\n')
+  assert.equal(r.ok, true)
+  assert.equal(r.warnings.length, 1)
+})
+
+test('超过 120 行要拒', () => {
+  const body = '# X\n\n## 硬事实\n- **a** —— 症状：b\n\n## 步骤\n' + Array.from({ length: 130 }, (_, i) => i + '. 行').join('\n')
+  const r = validateBody(body)
+  assert.equal(r.ok, false)
+})
+
+test('合并时丢旧事实要拦', () => {
+  const next = GOOD_BODY.replace('- **抓不到 mp4** —— 症状：HTML 里搜不到 mp4，只有 72KB 的壳。\n', '')
+  const r = checkMerge(GOOD_BODY, next)
+  assert.equal(r.ok, false)
+  assert.equal(r.missing[0].key, '抓不到 mp4')
+})
+
+test('dropped 里说明理由就放行', () => {
+  const next = GOOD_BODY.replace('- **抓不到 mp4** —— 症状：HTML 里搜不到 mp4，只有 72KB 的壳。\n', '')
+  const r = checkMerge(GOOD_BODY, next, ['抓不到 mp4|2026-12 起网页版已能直接拿到 mp4'])
+  assert.equal(r.ok, true)
+})
+
+test('全部保留就通过', () => {
+  const next = GOOD_BODY + '\n- **B 站要 cookie** —— 症状：未登录只给 6 分钟试看。\n'
+  assert.equal(checkMerge(GOOD_BODY, next).ok, true)
+})
+
+// ---------- secrets ----------
+test('扫出 npm 令牌', () => {
+  const r = scanSecrets('export NPM_TOKEN=npm_TestTestTestTestTestTestTestTestTest')
+  assert.equal(r.ok, false)
+  assert.equal(r.hits[0].id, 'npm-token')
+})
+
+test('扫出 GitHub PAT 与内网地址', () => {
+  assert.equal(scanSecrets('git clone https://ghp_TestTestTestTestTestTestTestTestTest@github.com/x/y').ok, false)
+  assert.equal(scanSecrets('proxy http://127.0.0.1:7892').ok, false)
+  assert.equal(scanSecrets('内网 192.168.1.5').ok, false)
+})
+
+test('干净正文放行', () => {
+  assert.equal(scanSecrets(GOOD_BODY).ok, true)
+  assert.equal(scanSecrets('用 $NPM_TOKEN 环境变量').ok, true)
+})
+
+// ---------- store ----------
+const home = mkdtempSync(join(tmpdir(), 'skillforge-'))
+test('写入 / 读取 / 列举', () => {
+  writeTopic('video-watching', { description: '看视频', whenToUse: '要判断画面' }, GOOD_BODY, { auto: true }, home)
+  const topic = readTopic('video-watching', home)
+  assert.ok(topic.text.startsWith('---'))
+  assert.equal(topic.data.description, '看视频')
+  const list = listTopics(home)
+  assert.equal(list.length, 1)
+  assert.equal(list[0].auto, true)
+})
+
+test('主题名不合法要抛', () => {
+  assert.throws(() => readTopic('../etc/passwd', home), /主题名/)
+  assert.throws(() => writeTopic('Bad Name', {}, 'x', {}, home), /主题名/)
+})
+
+test('移除进回收站', () => {
+  writeTopic('tmp-topic', { description: 'x' }, GOOD_BODY, {}, home)
+  const r = removeTopic('tmp-topic', home)
+  assert.equal(r.removed, true)
+  assert.ok(existsSync(r.trash))
+  assert.equal(readTopic('tmp-topic', home), null)
+})
+
+test('配置读写与默认值', () => {
+  assert.equal(readConfig(home).enabled, true)
+  const next = writeConfig({ enabled: false, blocked: ['video-watching'] }, home)
+  assert.equal(next.enabled, false)
+  assert.deepEqual(readConfig(home).blocked, ['video-watching'])
+  assert.equal(existsSync(join(home, 'skillforge', 'config.json')), true)
+})
+
+test('上限状态', () => {
+  const fresh = mkdtempSync(join(tmpdir(), 'skillforge-cap-'))
+  writeConfig({ cap: 1, warn: 1 }, fresh)
+  writeTopic('a-topic', { description: 'a' }, GOOD_BODY, {}, fresh)
+  const state = capState(fresh)
+  assert.equal(state.count, 1)
+  assert.equal(state.atCap, true)
+})
+
+// ---------- detect ----------
+test('失败后换工具成功才算信号', () => {
+  const tracker = createSignalTracker()
+  const agent = { id: 'a' }
+  tracker.record(agent, 'read', true)
+  tracker.record(agent, 'read', false)
+  assert.equal(tracker.take(agent), null)
+  tracker.record(agent, 'pwsh', false)
+  const signal = tracker.take(agent)
+  assert.ok(signal)
+  assert.equal(signal.pairs.at(-1).failed, 'read')
+  assert.equal(signal.pairs.at(-1).ok, 'pwsh')
+})
+
+test('提示过之后不重复催', () => {
+  const tracker = createSignalTracker()
+  const agent = { id: 'b' }
+  tracker.record(agent, 'read', true)
+  tracker.record(agent, 'pwsh', false)
+  assert.ok(tracker.take(agent))
+  assert.equal(tracker.take(agent), null)
+})
+
+test('写进 skill 后重置', () => {
+  const tracker = createSignalTracker()
+  const agent = { id: 'c' }
+  tracker.record(agent, 'read', true)
+  tracker.record(agent, 'pwsh', false)
+  tracker.take(agent)
+  tracker.consume(agent)
+  assert.equal(tracker.take(agent), null)
+})
+
+// ---------- prompt ----------
+test('提示文本带上计数与屏蔽名单', () => {
+  const t = nudgeText({ pairs: [{ failed: 'read', ok: 'pwsh' }], count: 28, cap: 30, atCap: false, nearCap: true, blocked: ['video-watching'] })
+  assert.ok(t.includes('read → pwsh'))
+  assert.ok(t.includes('28/30'))
+  assert.ok(t.includes('video-watching'))
+})
+
+// ---------- plugin wiring ----------
+test('apply 注册四个工具和两个钩子', () => {
+  const hooks = []
+  const tools = []
+  const fake = {
+    logger: { warn() {}, error() {} },
+    on(name, fn) { hooks.push(name) },
+    inject(_names, fn) { fn() },
+    effect(fn) { return fn() },
+    tools: { register(tool) { tools.push(tool.name) } },
+  }
+  apply(fake)
+  assert.deepEqual(tools.sort(), ['skillforge_open', 'skillforge_remove', 'skillforge_save', 'skillforge_topics'])
+  assert.ok(hooks.includes('tools/post-execute'))
+  assert.ok(hooks.includes('system-prompt/assemble'))
+})
+
+test('含冒号的说明会被引号包住', () => {
+  const text = stringifyFrontmatter({ name: 'x', description: '任务：看视频', whenToUse: 'a: b' }, GOOD_BODY)
+  assert.ok(text.includes('whenToUse: "a: b"'))
+})
+
+
+// ---------- 工具级联调（真的走 apply 注册出来的 execute） ----------
+test('execute 级：拒 token、能存、合并拦丢事实', () => {
+  const sandbox = mkdtempSync(join(tmpdir(), 'skillforge-exec-'))
+  const prevHome = process.env.DSH_HOME
+  process.env.DSH_HOME = sandbox
+  try {
+    const tools = {}
+    const fake = {
+      logger: { warn() {}, error() {} },
+      on() {},
+      inject(_names, fn) { fn() },
+      effect(fn) { return fn() },
+      tools: { register(tool) { tools[tool.name] = tool } },
+    }
+    apply(fake)
+    const save = tools.skillforge_save
+
+    const dirty = save.execute({
+      slug: 'video-watching', create: true, description: '看视频',
+      body: GOOD_BODY + '\n跑之前先 export NPM_TOKEN=npm_TestTestTestTestTestTestTestTestTest\n',
+    })
+    assert.equal(dirty.ok, false)
+    assert.ok(dirty.message.includes('拒写'))
+
+    const first = save.execute({ slug: 'video-watching', create: true, description: '看视频', whenToUse: '要判断画面', body: GOOD_BODY })
+    assert.equal(first.ok, true)
+    assert.equal(readTopic('video-watching', sandbox).data.description, '看视频')
+
+    const shrunk = save.execute({ slug: 'video-watching', body: GOOD_BODY.replace('- **抓不到 mp4** —— 症状：HTML 里搜不到 mp4，只有 72KB 的壳。\n', '') })
+    assert.equal(shrunk.ok, false)
+    assert.ok(shrunk.message.includes('合并校验'))
+
+    const merged = save.execute({
+      slug: 'video-watching',
+      body: GOOD_BODY + '\n- **B 站要 cookie** —— 症状：未登录只给 6 分钟试看。\n',
+    })
+    assert.equal(merged.ok, true)
+    assert.equal(tools.skillforge_open.execute({ slug: 'video-watching' }).found, true)
+    assert.equal(tools.skillforge_topics.execute().count, 1)
+    assert.equal(tools.skillforge_remove.execute({ slug: 'video-watching' }).ok, true)
+    assert.equal(tools.skillforge_topics.execute().count, 0)
+  } finally {
+    if (prevHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = prevHome
+    rmSync(sandbox, { recursive: true, force: true })
+  }
+})
+
+rmSync(home, { recursive: true, force: true })
+
+if (failures.length) {
+  console.error('FAILED ' + failures.length + '/' + (passed + failures.length))
+  for (const f of failures) console.error(' - ' + f)
+  process.exit(1)
+}
+console.log('ok ' + passed + ' tests')

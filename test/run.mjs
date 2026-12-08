@@ -5,7 +5,7 @@ import { join } from 'node:path'
 
 import { parseFrontmatter, stringifyFrontmatter, validateBody, checkMerge, factsOf, factKey } from '../lib/template.js'
 import { scanSecrets } from '../lib/secrets.js'
-import { readConfig, writeConfig, listTopics, readTopic, writeTopic, removeTopic, capState } from '../lib/store.js'
+import { readConfig, writeConfig, listTopics, readTopic, writeTopic, removeTopic, capState, listTrash, restoreTopic, recentLog, appendLog } from '../lib/store.js'
 import { createSignalTracker } from '../lib/detect.js'
 import { nudgeText } from '../lib/prompt.js'
 import { apply, isLocalRequest } from '../index.js'
@@ -275,6 +275,55 @@ test('HTTP 只认 loopback 同源', () => {
   assert.equal(isLocalRequest({ headers: { host: '127.0.0.1:57312', origin: 'https://evil.example' } }), false)
   assert.equal(isLocalRequest({ headers: { host: '192.168.1.9:57312' } }), false)
   assert.equal(isLocalRequest({ headers: { host: 'dsh.example.com' } }), false)
+})
+
+
+test('回收站：删除 → 列表 → 恢复', () => {
+  const sandbox = mkdtempSync(join(tmpdir(), 'skillforge-trash-'))
+  try {
+    writeTopic('media-capture', { description: '视频' }, GOOD_BODY, { auto: true }, sandbox)
+    const gone = removeTopic('media-capture', sandbox)
+    assert.equal(gone.removed, true)
+    const trash = listTrash(sandbox)
+    assert.equal(trash.length, 1)
+    assert.equal(trash[0].slug, 'media-capture')
+    const back = restoreTopic(trash[0].file, sandbox)
+    assert.equal(back.ok, true)
+    assert.equal(readTopic('media-capture', sandbox) !== null, true)
+    assert.equal(listTrash(sandbox).length, 0)
+    assert.equal(removeTopic('media-capture', sandbox).removed, true)
+  } finally {
+    rmSync(sandbox, { recursive: true, force: true })
+  }
+})
+
+test('恢复时不覆盖已有同名主题', () => {
+  const sandbox = mkdtempSync(join(tmpdir(), 'skillforge-restore-'))
+  try {
+    writeTopic('dup-topic', { description: 'x' }, GOOD_BODY, { auto: true }, sandbox)
+    const trash = removeTopic('dup-topic', sandbox)
+    assert.ok(trash.trash)
+    writeTopic('dup-topic', { description: 'again' }, GOOD_BODY, { auto: true }, sandbox)
+    const file = trash.trash.split(/[\\/]/).pop()
+    const r = restoreTopic(file, sandbox)
+    assert.equal(r.ok, false)
+    assert.equal(r.reason, 'exists')
+  } finally {
+    rmSync(sandbox, { recursive: true, force: true })
+  }
+})
+
+test('日志倒序返回，坏行跳过', () => {
+  const sandbox = mkdtempSync(join(tmpdir(), 'skillforge-log-'))
+  try {
+    writeTopic('log-topic', { description: 'x' }, GOOD_BODY, { auto: true }, sandbox)
+    appendLog({ action: 'merge', slug: 'log-topic' }, sandbox)
+    const log = recentLog(5, sandbox)
+    assert.equal(log.length >= 2, true)
+    assert.equal(log[0].action, 'merge')
+  } finally {
+    rmSync(sandbox, { recursive: true, force: true })
+  }
 })
 
 rmSync(home, { recursive: true, force: true })

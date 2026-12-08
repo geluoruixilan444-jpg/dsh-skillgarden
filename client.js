@@ -1,9 +1,11 @@
 /**
  * dsh-skillgarden —— 客户端那一半：设置页里的『技能花园』卡片。
  *
- * 只做三件事：开关提示、管理屏蔽名单、看主题清单和用了多少格。
- * 数据全部来自宿主只读接口 GET /dsh-skillgarden/state.json，写只走 POST /dsh-skillgarden/config。
- * 格式与 DSH 内置客户端插件一致：__ModuleLoader__ 懒 CJS，无构建步骤。
+ * 只做「看」和「救」，不做「写」：
+ *   写正文要过三道闸（模板 / 合并校验 / 凭证扫描），那发生在对话里；
+ *   面板负责挑主题、读全文、复制合并口令、从回收站捞回来。
+ * 数据来自宿主只读接口，写只走 POST /dsh-skillgarden/config 和 /restore。
+ * 格式：__ModuleLoader__ 懒 CJS，无构建、无外部依赖。
  * 铁律：这里任何一步失败都只影响这张卡片，不能把设置页搞崩。
  */
 window.__ModuleLoader__.load({
@@ -14,10 +16,13 @@ window.__ModuleLoader__.load({
     var React = require('react')
     var h = React.createElement
 
-    window.__DSH_SKILLGARDEN_CLIENT__ = 'v1'
+    window.__DSH_SKILLGARDEN_CLIENT__ = 'v2'
 
-    var STATE_URL = '/dsh-skillgarden/state.json'
-    var CONFIG_URL = '/dsh-skillgarden/config'
+    var BASE = '/dsh-skillgarden'
+    var STATE_URL = BASE + '/state.json'
+    var CONFIG_URL = BASE + '/config'
+    var TOPIC_URL = BASE + '/topic.json?slug='
+    var RESTORE_URL = BASE + '/restore'
 
     var S = {
       wrap: { padding: '20px 24px', fontSize: '13px', lineHeight: 1.6 },
@@ -28,26 +33,30 @@ window.__ModuleLoader__.load({
       blockTitle: { fontWeight: 600, marginBottom: '8px' },
       row: { display: 'flex', gap: '8px', alignItems: 'center', marginBottom: '10px', flexWrap: 'wrap' },
       input: {
-        flex: 1, minWidth: '160px', padding: '6px 10px', borderRadius: '8px',
-        border: '1px solid rgba(128,128,128,0.35)', background: 'transparent',
-        color: 'inherit', fontSize: '13px', outline: 'none',
+        padding: '6px 10px', borderRadius: '8px', border: '1px solid rgba(128,128,128,0.35)',
+        background: 'transparent', color: 'inherit', fontSize: '13px', outline: 'none',
       },
       btn: {
-        padding: '6px 12px', borderRadius: '8px', border: '1px solid rgba(128,128,128,0.35)',
+        padding: '5px 11px', borderRadius: '8px', border: '1px solid rgba(128,128,128,0.35)',
         background: 'transparent', color: 'inherit', cursor: 'pointer', fontSize: '12px',
       },
       chip: {
         display: 'inline-flex', alignItems: 'center', gap: '6px', padding: '2px 8px',
         borderRadius: '999px', border: '1px solid rgba(128,128,128,0.35)', fontSize: '12px',
       },
-      x: { cursor: 'pointer', opacity: 0.55 },
       name: { fontFamily: 'ui-monospace, Consolas, monospace', fontSize: '13px', fontWeight: 600 },
       desc: { opacity: 0.78, margin: '4px 0 0' },
+      pre: {
+        margin: '8px 0 0', padding: '10px 12px', borderRadius: '8px',
+        background: 'rgba(128,128,128,0.10)', fontSize: '12px', lineHeight: 1.55,
+        whiteSpace: 'pre-wrap', wordBreak: 'break-word', maxHeight: '360px', overflow: 'auto',
+        fontFamily: 'ui-monospace, Consolas, monospace',
+      },
       warn: { color: '#d97706' },
       err: { color: '#dc2626' },
-      ok: { color: '#059669' },
       empty: { opacity: 0.6, padding: '10px 0' },
       meter: { height: '6px', borderRadius: '999px', background: 'rgba(128,128,128,0.2)', overflow: 'hidden', marginTop: '6px' },
+      line: { padding: '6px 0', borderTop: '1px solid rgba(128,128,128,0.15)' },
     }
 
     function readJson(url) {
@@ -63,9 +72,28 @@ window.__ModuleLoader__.load({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(value),
       }).then(
-        function (res) { if (!res.ok) throw new Error('HTTP ' + res.status); return res.json() },
+        function (res) { return res.json() },
         function (error) { return { error: String((error && error.message) || error) } },
       )
+    }
+
+    function copyText(t) {
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) { navigator.clipboard.writeText(t); return true }
+      } catch (error) { /* 剪贴板被拒不算错 */ }
+      return false
+    }
+
+    function ago(iso) {
+      if (!iso) return ''
+      var ms = Date.now() - new Date(iso).getTime()
+      if (!isFinite(ms) || ms < 0) return ''
+      var min = Math.floor(ms / 60000)
+      if (min < 1) return '刚刚'
+      if (min < 60) return min + ' 分钟前'
+      var hr = Math.floor(min / 60)
+      if (hr < 24) return hr + ' 小时前'
+      return Math.floor(hr / 24) + ' 天前'
     }
 
     function SettingsPage() {
@@ -81,6 +109,21 @@ window.__ModuleLoader__.load({
       var ns = React.useState('')
       var newSlug = ns[0]
       var setNewSlug = ns[1]
+      var opened = React.useState(null)
+      var openSlug = opened[0]
+      var setOpenSlug = opened[1]
+      var texts = React.useState({})
+      var cache = texts[0]
+      var setCache = texts[1]
+      var mergeA = React.useState('')
+      var a = mergeA[0]
+      var setA = mergeA[1]
+      var mergeB = React.useState('')
+      var b = mergeB[0]
+      var setB = mergeB[1]
+      var copied = React.useState(false)
+      var isCopied = copied[0]
+      var setCopied = copied[1]
 
       var load = React.useCallback(function () {
         setLoading('loading')
@@ -102,12 +145,40 @@ window.__ModuleLoader__.load({
         })
       }
 
+      function openTopic(slug) {
+        if (openSlug === slug) { setOpenSlug(null); return }
+        setOpenSlug(slug)
+        if (cache[slug]) return
+        readJson(TOPIC_URL + encodeURIComponent(slug)).then(function (data) {
+          if (data && data.text) {
+            setCache(function (prev) {
+              var next = Object.assign({}, prev)
+              next[slug] = data.text
+              return next
+            })
+          } else if (data && data.error) {
+            setError(data.error)
+          }
+        })
+      }
+
+      function restore(file) {
+        postJson(RESTORE_URL, { file: file }).then(function (res) {
+          if (res && res.error) { setError(res.error); return }
+          setError('')
+          load()
+        })
+      }
+
       var topics = state && Array.isArray(state.topics) ? state.topics : []
       var cfg = (state && state.config) || {}
       var blocked = Array.isArray(cfg.blocked) ? cfg.blocked : []
+      var trash = state && Array.isArray(state.trash) ? state.trash : []
+      var log = state && Array.isArray(state.log) ? state.log : []
       var cap = Number((state && state.cap) || 30)
       var count = Number((state && state.count) || 0)
       var pct = cap > 0 ? Math.min(100, Math.round((count / cap) * 100)) : 0
+      var command = a && b && a !== b ? '把主题 ' + a + ' 并进 ' + b : ''
 
       return h(
         'div',
@@ -119,7 +190,7 @@ window.__ModuleLoader__.load({
           h('span', { style: { opacity: 0.5 } }, count + ' / ' + cap + ' 个主题'),
         ),
         h('div', { style: S.hint }, '踩过坑才跑通的经验，并进对应的主题 skill 里；写盘前会先问你。'),
-        error ? h('div', { style: S.err, marginBottom: '10px' }, '读取失败：' + error) : null,
+        error ? h('div', { style: { ...S.err, marginBottom: '10px' } }, error) : null,
 
         h(
           'div',
@@ -137,10 +208,108 @@ window.__ModuleLoader__.load({
           ),
           h('div', { style: S.meter }, h('div', { style: { width: pct + '%', height: '100%', background: count >= cap ? '#dc2626' : '#059669' } })),
           count >= cap
-            ? h('div', { style: { ...S.warn, marginTop: '8px' } }, '到上限了：再加主题前，先在这里删一个，或让模型把它并进已有主题。')
+            ? h('div', { style: { ...S.warn, marginTop: '8px' } }, '到上限了：再加主题前，先删一个，或让模型把它并进已有主题。')
             : count >= Math.round(cap * 0.8)
               ? h('div', { style: { ...S.warn, marginTop: '8px' } }, '快满了：能并进已有主题的就别新建。')
               : null,
+        ),
+
+        h(
+          'div',
+          { style: S.block },
+          h('div', { style: S.blockTitle }, '主题'),
+          h(
+            'div',
+            { style: { display: 'flex', justifyContent: 'flex-end', marginBottom: '6px' } },
+            h('button', { style: S.btn, onClick: load }, loading === 'loading' ? '刷新中' : '刷新'),
+          ),
+          topics.length === 0
+            ? h('div', { style: S.empty }, '还没有主题 skill。等某次任务换了路线才跑通，我会先问你。')
+            : topics.map(function (t) {
+                return h(
+                  'div',
+                  { key: t.slug, style: S.line },
+                  h(
+                    'div',
+                    { style: { display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' } },
+                    h('span', { style: S.name }, t.slug),
+                    t.auto ? h('span', { style: { ...S.chip, opacity: 0.8 } }, '花园写入') : null,
+                    h('span', { style: { opacity: 0.45, fontSize: '11px' } }, Math.round((t.bytes || 0) / 102.4) / 10 + ' KB · ' + ago(t.updatedAt)),
+                    h('button', { style: S.btn, onClick: function () { openTopic(t.slug) } }, openSlug === t.slug ? '收起' : '看全文'),
+                  ),
+                  h('div', { style: S.desc }, t.description || '(没有说明)'),
+                  openSlug === t.slug
+                    ? h('pre', { style: S.pre }, cache[t.slug] || '读取中…')
+                    : null,
+                )
+              }),
+        ),
+
+        h(
+          'div',
+          { style: S.block },
+          h('div', { style: S.blockTitle }, '合并'),
+          h('div', { style: { opacity: 0.6, marginBottom: '8px' } }, '面板只负责挑，合并由我在对话里做——要读两份全文、保留旧事实、过凭证扫描。'),
+          h(
+            'div',
+            { style: S.row },
+            h('select', {
+              style: S.input, value: a,
+              onChange: function (e) { setA(e.target.value) },
+            }, [h('option', { key: '', value: '' }, '源主题…')].concat(topics.map(function (t) { return h('option', { key: t.slug, value: t.slug }, t.slug) }))),
+            h('span', { style: { opacity: 0.5 } }, '并进'),
+            h('select', {
+              style: S.input, value: b,
+              onChange: function (e) { setB(e.target.value) },
+            }, [h('option', { key: '', value: '' }, '目标主题…')].concat(topics.map(function (t) { return h('option', { key: t.slug, value: t.slug }, t.slug) }))),
+            h(
+              'button',
+              {
+                style: S.btn,
+                onClick: function () {
+                  if (!command) return
+                  setCopied(copyText(command))
+                  setTimeout(function () { setCopied(false) }, 1500)
+                },
+              },
+              isCopied ? '已复制' : '复制口令',
+            ),
+          ),
+          command ? h('div', { style: { ...S.pre, marginTop: '0' } }, command) : null,
+        ),
+
+        h(
+          'div',
+          { style: S.block },
+          h('div', { style: S.blockTitle }, '回收站'),
+          trash.length === 0
+            ? h('div', { style: S.empty }, '空的')
+            : trash.map(function (item) {
+                return h(
+                  'div',
+                  { key: item.file, style: { ...S.line, display: 'flex', gap: '8px', alignItems: 'center' } },
+                  h('span', { style: S.name }, item.slug),
+                  h('span', { style: { opacity: 0.45, fontSize: '11px' } }, ago(item.deletedAt) + '删的'),
+                  h('button', { style: S.btn, onClick: function () { restore(item.file) } }, '恢复'),
+                )
+              }),
+        ),
+
+        h(
+          'div',
+          { style: S.block },
+          h('div', { style: S.blockTitle }, '最近写入'),
+          log.length === 0
+            ? h('div', { style: S.empty }, '还没有记录')
+            : log.map(function (item, i) {
+                var verb = item.action === 'remove' ? '移进回收站' : item.action === 'restore' ? '恢复' : item.action === 'merge' ? '并入' : '新建'
+                return h(
+                  'div',
+                  { key: i, style: { padding: '3px 0', fontSize: '12px', opacity: 0.8 } },
+                  h('span', { style: { opacity: 0.5, marginRight: '8px' } }, ago(item.at)),
+                  verb + ' ' + (item.slug || ''),
+                )
+              }),
         ),
 
         h(
@@ -150,79 +319,38 @@ window.__ModuleLoader__.load({
           h('div', { style: { opacity: 0.6, marginBottom: '8px' } }, '列在这里的主题，以后遇到同类经验不会再问你。'),
           blocked.length === 0
             ? h('div', { style: S.empty }, '还没有屏蔽任何主题')
-            : h(
-                'div',
-                { style: S.row },
-                blocked.map(function (slug) {
-                  return h(
-                    'span',
-                    { key: slug, style: S.chip },
-                    h('span', { style: { fontFamily: 'ui-monospace, Consolas, monospace' } }, slug),
-                    h(
-                      'span',
-                      {
-                        style: S.x,
-                        title: '取消屏蔽',
-                        onClick: function () {
-                          push({ blocked: blocked.filter(function (x) { return x !== slug }) })
-                        },
-                      },
-                      '×',
-                    ),
-                  )
-                }),
-              ),
+            : h('div', { style: S.row }, blocked.map(function (slug) {
+                return h(
+                  'span',
+                  { key: slug, style: S.chip },
+                  h('span', { style: { fontFamily: 'ui-monospace, Consolas, monospace' } }, slug),
+                  h('span', {
+                    style: { cursor: 'pointer', opacity: 0.55 },
+                    title: '取消屏蔽',
+                    onClick: function () { push({ blocked: blocked.filter(function (x) { return x !== slug }) }) },
+                  }, '×'),
+                )
+              })),
           h(
             'div',
             { style: S.row },
             h('input', {
-              style: S.input,
+              style: { ...S.input, flex: 1, minWidth: '160px' },
               placeholder: '要屏蔽的主题名，例如 video-watching',
               value: newSlug,
               onChange: function (e) { setNewSlug(e.target.value) },
             }),
-            h(
-              'button',
-              {
-                style: S.btn,
-                onClick: function () {
-                  var slug = String(newSlug || '').trim()
-                  if (!/^[a-z0-9][a-z0-9-]{0,63}$/.test(slug)) { setError('主题名只能是 a-z0-9- 的小写，最多 64 字'); return }
-                  if (blocked.indexOf(slug) >= 0) { setNewSlug(''); return }
-                  push({ blocked: blocked.concat([slug]) })
-                  setNewSlug('')
-                },
+            h('button', {
+              style: S.btn,
+              onClick: function () {
+                var slug = String(newSlug || '').trim()
+                if (!/^[a-z0-9][a-z0-9-]{0,63}$/.test(slug)) { setError('主题名只能是 a-z0-9- 的小写，最多 64 字'); return }
+                if (blocked.indexOf(slug) >= 0) { setNewSlug(''); return }
+                push({ blocked: blocked.concat([slug]) })
+                setNewSlug('')
               },
-              '加入',
-            ),
+            }, '加入'),
           ),
-        ),
-
-        h(
-          'div',
-          { style: S.block },
-          h(
-            'div',
-            { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' } },
-            h('span', { style: S.blockTitle }, '主题'),
-            h('button', { style: S.btn, onClick: load }, loading === 'loading' ? '刷新中' : '刷新'),
-          ),
-          topics.length === 0
-            ? h('div', { style: S.empty }, '还没有主题 skill。等某次任务换了路线才跑通，我会先问你。')
-            : topics.map(function (t) {
-                return h(
-                  'div',
-                  { key: t.slug, style: { padding: '8px 0', borderTop: '1px solid rgba(128,128,128,0.15)' } },
-                  h(
-                    'div',
-                    { style: { display: 'flex', gap: '8px', alignItems: 'center' } },
-                    h('span', { style: S.name }, t.slug),
-                    t.auto ? h('span', { style: { ...S.chip, opacity: 0.8 } }, '花园写入') : null,
-                    h('span', { style: { opacity: 0.45, fontSize: '11px' } }, Math.round((t.bytes || 0) / 102.4) / 10 + ' KB'),
-                  ),
-                  h('div', { style: S.desc }, t.description || '(没有说明)'),
-                )
-              }),
         ),
       )
     }
@@ -237,9 +365,7 @@ window.__ModuleLoader__.load({
               name: 'settings.section',
               id: 'skillgarden',
               order: 27,
-              label: function () {
-                return '技能花园'
-              },
+              label: function () { return '技能花园' },
             },
             SettingsPage,
           )

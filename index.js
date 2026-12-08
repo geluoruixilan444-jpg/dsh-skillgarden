@@ -16,7 +16,7 @@ import { scanSecrets } from './lib/secrets.js'
 import { validateBody, checkMerge } from './lib/template.js'
 import {
   readConfig, writeConfig, listTopics, readTopic, writeTopic, removeTopic,
-  capState, isValidSlug, paths,
+  capState, isValidSlug, paths, listTrash, restoreTopic, recentLog,
 } from './lib/store.js'
 
 // 宿主里一定有 @deepseek-ai/dsh-tools；独立跑测试时没有，identity 也够用（它只是补齐类型）。
@@ -298,7 +298,28 @@ async function handleWeb(req, res) {
         atCap: cap.atCap,
         nearCap: cap.nearCap,
         skillsDir: paths().skillsDir,
+        trash: listTrash(),
+        log: recentLog(10),
       })
+    }
+    if (pathname === ROUTE + '/topic.json' && req.method === 'GET') {
+      const slug = new URL(url, 'http://localhost').searchParams.get('slug') || ''
+      const topic = readTopic(slug)
+      if (!topic) return json(res, 404, { error: '没有这个主题：' + slug })
+      return json(res, 200, { slug, text: topic.text, description: topic.data.description || '', whenToUse: topic.data.whenToUse || '' })
+    }
+    if (pathname === ROUTE + '/trash.json' && req.method === 'GET') {
+      return json(res, 200, { trash: listTrash() })
+    }
+    if (pathname === ROUTE + '/restore' && req.method === 'POST') {
+      const raw = await readBody(req)
+      const payload = raw ? JSON.parse(raw) : {}
+      const result = restoreTopic(payload.file)
+      if (!result.ok) {
+        const why = result.reason === 'exists' ? '那个主题已经存在了，先处理掉再恢复' : '回收站里找不到这个文件'
+        return json(res, 409, { error: why, detail: result })
+      }
+      return json(res, 200, { ok: true, slug: result.slug })
     }
     if (pathname === ROUTE + '/config' && req.method === 'POST') {
       const raw = await readBody(req)

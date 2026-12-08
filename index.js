@@ -229,6 +229,7 @@ export function apply(ctx) {
     execute(args) {
       const slug = String((args && args.slug) || '').trim()
       const result = removeTopic(slug)
+      if (result.foreign) return { message: '这个 skill 不是技能花园写的（可能是你手写或别的插件装的），我不动它。要删请手动处理：' + slug, ok: false }
       if (!result.removed) return { message: '没有这个主题：' + slug, ok: false }
       const cap = capState()
       return { message: '已移进回收站：' + result.trash + '\n主题数 ' + cap.count + '/' + cap.cap, ok: true, trash: result.trash }
@@ -266,10 +267,25 @@ function json(res, status, value) {
   res.end(JSON.stringify(value))
 }
 
+export function isLocalRequest(req) {
+  const host = String(req.headers.host || '')
+  const hostname = host.split(':')[0]
+  if (hostname !== '127.0.0.1' && hostname !== 'localhost' && hostname !== '[::1]') return false
+  const origin = req.headers.origin
+  if (!origin) return true
+  try {
+    const o = new URL(origin)
+    return o.hostname === '127.0.0.1' || o.hostname === 'localhost' || o.hostname === '[::1]'
+  } catch {
+    return false
+  }
+}
+
 async function handleWeb(req, res) {
   const url = String(req.url || '')
   const pathname = url.split('?')[0]
   try {
+    if (!isLocalRequest(req)) return json(res, 403, { error: 'loopback only' })
     if (pathname === ROUTE + '/state.json' && req.method === 'GET') {
       const cfg = readConfig()
       const topics = listTopics()

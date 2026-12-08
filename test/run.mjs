@@ -8,7 +8,8 @@ import { scanSecrets } from '../lib/secrets.js'
 import { readConfig, writeConfig, listTopics, readTopic, writeTopic, removeTopic, capState } from '../lib/store.js'
 import { createSignalTracker } from '../lib/detect.js'
 import { nudgeText } from '../lib/prompt.js'
-import { apply } from '../index.js'
+import { apply, isLocalRequest } from '../index.js'
+import { mkdirSync, writeFileSync } from 'node:fs'
 
 let passed = 0
 const failures = []
@@ -251,6 +252,29 @@ test('execute 级：拒 token、能存、合并拦丢事实', () => {
     else process.env.DSH_HOME = prevHome
     rmSync(sandbox, { recursive: true, force: true })
   }
+})
+
+
+test('手写的 skill 不许被花园删掉', () => {
+  const sandbox = mkdtempSync(join(tmpdir(), 'skillforge-foreign-'))
+  try {
+    mkdirSync(join(sandbox, 'skills', 'my-own'), { recursive: true })
+    writeFileSync(join(sandbox, 'skills', 'my-own', 'SKILL.md'), stringifyFrontmatter({ name: 'my-own', description: '手写' }, GOOD_BODY), 'utf8')
+    const r = removeTopic('my-own', sandbox)
+    assert.equal(r.removed, false)
+    assert.equal(r.foreign, true)
+    assert.equal(readTopic('my-own', sandbox) !== null, true)
+  } finally {
+    rmSync(sandbox, { recursive: true, force: true })
+  }
+})
+
+test('HTTP 只认 loopback 同源', () => {
+  assert.equal(isLocalRequest({ headers: { host: '127.0.0.1:57312' } }), true)
+  assert.equal(isLocalRequest({ headers: { host: '127.0.0.1:57312', origin: 'http://127.0.0.1:57312' } }), true)
+  assert.equal(isLocalRequest({ headers: { host: '127.0.0.1:57312', origin: 'https://evil.example' } }), false)
+  assert.equal(isLocalRequest({ headers: { host: '192.168.1.9:57312' } }), false)
+  assert.equal(isLocalRequest({ headers: { host: 'dsh.example.com' } }), false)
 })
 
 rmSync(home, { recursive: true, force: true })

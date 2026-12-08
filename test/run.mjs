@@ -216,7 +216,7 @@ test('execute 级：拒 token、能存、合并拦丢事实', () => {
     const fake = {
       logger: { warn() {}, error() {} },
       on() {},
-      inject(_names, fn) { fn() },
+      inject(names, fn) { if (names.includes('webServer')) fn({ webServer: { register() {} }, effect: (f) => f() }); else fn() },
       effect(fn) { return fn() },
       tools: { register(tool) { tools[tool.name] = tool } },
     }
@@ -337,10 +337,12 @@ test('HTTP 路由：state / topic / trash / restore / config', async () => {
     const fake = {
       logger: { warn() {}, error() {} },
       on() {},
-      inject(_names, fn) { fn() },
+      inject(names, fn) {
+        if (names.includes('webServer')) fn({ webServer: { register(route) { handler = route.handler } }, effect: (f) => f() })
+        else fn()
+      },
       effect(fn) { return fn() },
       tools: { register() {} },
-      webServer: { register(route) { handler = route.handler } },
     }
     apply(fake)
     assert.equal(typeof handler, 'function')

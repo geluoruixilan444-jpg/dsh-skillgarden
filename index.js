@@ -244,22 +244,23 @@ export function apply(ctx) {
   }))
 
   // ---------- 给设置页的只读状态 + 开关 ----------
-  const webServer = ctx.webServer || (typeof ctx.get === 'function' ? ctx.get('webServer') : null)
-  if (webServer) {
-    const install = () => {
-      try {
-        ctx.effect(() => webServer.register({ kind: 'prefix', path: ROUTE, handler: handleWeb }))
-      } catch (error) {
-        if (!/duplicate/i.test(String(error && error.message))) {
-          logger.warn('[dsh-skillgarden] 路由注册失败: ' + (error && error.message))
+  // Cordis 里碰 service 属性前必须先 inject，否则直接抛
+  // cannot get property "webServer" without inject（插件整个起不来）。
+  try {
+    ctx.inject(['webServer'], (child) => {
+      child.effect(() => {
+        try {
+          return child.webServer.register({ kind: 'prefix', path: ROUTE, handler: handleWeb })
+        } catch (error) {
+          if (!/duplicate/i.test(String(error && error.message))) {
+            logger.warn('[dsh-skillgarden] 路由注册失败: ' + (error && error.message))
+          }
+          return () => {}
         }
-      }
-    }
-    if (typeof ctx.inject === 'function') {
-      try { ctx.inject(['webServer'], install) } catch { install() }
-    } else {
-      install()
-    }
+      })
+    })
+  } catch (error) {
+    logger.warn('[dsh-skillgarden] 拿不到 webServer 服务: ' + (error && error.message))
   }
 }
 

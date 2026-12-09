@@ -1,6 +1,6 @@
 {
   "name": "dsh-skillgarden",
-  "version": "0.5.0",
+  "version": "2.0.0",
   "description": "DeepSeek Harness 的技能花园：一次任务换了路线才跑通时，把那条经验并进对应的主题 skill（而不是每次存一个新文件），写盘前先问你保不保留。A topic-skill garden for DeepSeek Harness: fold hard-won route changes into growing topic skills, with a merge guard and a credential scan.",
   "type": "module",
   "main": "index.js",

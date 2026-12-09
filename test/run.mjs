@@ -91,8 +91,10 @@ test('扫出 npm 令牌', () => {
 
 test('扫出 GitHub PAT 与内网地址', () => {
   assert.equal(scanSecrets('git clone https://ghp_TestTestTestTestTestTestTestTestTest@github.com/x/y').ok, false)
-  assert.equal(scanSecrets('proxy http://127.0.0.1:7892').ok, false)
-  assert.equal(scanSecrets('内网 192.168.1.5').ok, false)
+  // 本机端口/内网地址降级成 warn：写「本机调试看 3080」不该整篇被拒
+  assert.equal(scanSecrets('proxy http://127.0.0.1:7892').ok, true)
+  assert.equal(scanSecrets('proxy http://127.0.0.1:7892').warnings.length, 1)
+  assert.equal(scanSecrets('内网 192.168.1.5').ok, true)
 })
 
 test('干净正文放行', () => {
@@ -447,6 +449,110 @@ test('列表带行数', () => {
   } finally {
     rmSync(sandbox, { recursive: true, force: true })
   }
+})
+
+
+test('本机端口和 token 同行才算错误', () => {
+  const r = scanSecrets('curl http://127.0.0.1:3080 -H "Authorization: Bearer npm_TestTestTestTestTestTest"')
+  assert.equal(r.ok, false)
+  assert.ok(r.blocking.length >= 1)
+})
+
+test('示例密码不再误伤', () => {
+  assert.equal(scanSecrets('password = 123456').ok, true)
+  assert.equal(scanSecrets('password = Tr0ub4dor&3').ok, false)
+})
+
+test('allowLines 能放行指定行', () => {
+  const body = 'a\nnpm_TestTestTestTestTestTestTestTestTest\nb'
+  assert.equal(scanSecrets(body).ok, false)
+  assert.equal(scanSecrets(body, { allowLines: [2] }).ok, true)
+})
+
+test('同族工具之间不算换路线', () => {
+  const tracker = createSignalTracker()
+  const agent = { id: 'fam' }
+  tracker.record(agent, 'read', true, 'no such file')
+  tracker.record(agent, 'glob', false)
+  assert.equal(tracker.take(agent), null)
+  tracker.record(agent, 'bash', true, 'command failed')
+  tracker.record(agent, 'read', false)
+  assert.ok(tracker.take(agent))
+})
+
+test('手写 skill 默认拒绝覆盖，adopt 才接管', () => {
+  const sandbox = mkdtempSync(join(tmpdir(), 'skillforge-adopt-'))
+  const prev = process.env.DSH_HOME
+  process.env.DSH_HOME = sandbox
+  try {
+    const tools = {}
+    apply({
+      logger: { warn() {}, error() {} },
+      on() {},
+      inject(names, fn) { if (names.includes('webServer')) fn({ webServer: { register() {} }, effect: (f) => f() }); else fn() },
+      effect(fn) { return fn() },
+      tools: { register(t) { tools[t.name] = t } },
+    })
+    mkdirSync(join(sandbox, 'skills', 'video-watching'), { recursive: true })
+    writeFileSync(join(sandbox, 'skills', 'video-watching', 'SKILL.md'), stringifyFrontmatter({ name: 'video-watching', description: '我手写的' }, GOOD_BODY), 'utf8')
+
+    const denied = tools.skillgarden_save.execute({ slug: 'video-watching', description: 'x', body: GOOD_BODY })
+    assert.equal(denied.ok, false)
+    assert.equal(denied.needsAdopt, true)
+    assert.ok(readTopic('video-watching', sandbox).text.includes('我手写的'))
+
+    const adopted = tools.skillgarden_save.execute({ slug: 'video-watching', description: '接管了', body: GOOD_BODY, adopt: true })
+    assert.equal(adopted.ok, true)
+    assert.equal(readTopic('video-watching', sandbox).managed, true)
+  } finally {
+    if (prev === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = prev
+    rmSync(sandbox, { recursive: true, force: true })
+  }
+})
+
+test('旧正文不合模板时必须 replace 才重写', () => {
+  const sandbox = mkdtempSync(join(tmpdir(), 'skillforge-noshape-'))
+  const prev = process.env.DSH_HOME
+  process.env.DSH_HOME = sandbox
+  try {
+    const tools = {}
+    apply({
+      logger: { warn() {}, error() {} },
+      on() {},
+      inject(names, fn) { if (names.includes('webServer')) fn({ webServer: { register() {} }, effect: (f) => f() }); else fn() },
+      effect(fn) { return fn() },
+      tools: { register(t) { tools[t.name] = t } },
+    })
+    writeTopic('old-shape', { description: '老格式' }, GOOD_BODY, { auto: true }, sandbox)
+    const file = join(sandbox, 'skills', 'old-shape', 'SKILL.md')
+    // 花园自己的文件（带标记），但正文被改成了不合模板的形状
+    writeFileSync(file, '---\nname: old-shape\nx-skillgarden: managed\n---\n# 老格式\n\n## 坑\n- 旧事实A 会被覆盖\n', 'utf8')
+
+    const blocked = tools.skillgarden_save.execute({ slug: 'old-shape', body: GOOD_BODY })
+    assert.equal(blocked.ok, false)
+    assert.equal(blocked.needsReplace, true)
+
+    const forced = tools.skillgarden_save.execute({ slug: 'old-shape', body: GOOD_BODY, replace: true })
+    assert.equal(forced.ok, true)
+  } finally {
+    if (prev === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = prev
+    rmSync(sandbox, { recursive: true, force: true })
+  }
+})
+
+test('open 非法 slug 返回友好错误而不是抛', () => {
+  const tools = {}
+  apply({
+    logger: { warn() {}, error() {} },
+    on() {},
+    inject(names, fn) { if (names.includes('webServer')) fn({ webServer: { register() {} }, effect: (f) => f() }); else fn() },
+    effect(fn) { return fn() },
+    tools: { register(t) { tools[t.name] = t } },
+  })
+  const r = tools.skillgarden_open.execute({ slug: '../etc/passwd' })
+  assert.equal(r.found, false)
 })
 
 rmSync(home, { recursive: true, force: true })

@@ -85,7 +85,8 @@ export function apply(ctx) {
     try {
       const cfg = readConfig()
       if (!cfg.enabled) return assembled
-      const agent = context && context.agent
+      // context.agent 不在宿主公开类型里（dsh-agent 额外塞的）；context.scope 才是声明过的那个。
+      const agent = context && (context.agent || context.scope)
       if (agent) lastAgent = agent
       const signal = signals.take(agent)
       if (!signal) return assembled
@@ -130,14 +131,17 @@ export function apply(ctx) {
     execute() {
       const topics = listTopics()
       const cap = capState()
+      const garden = topics.filter((t) => t.auto)
+      const foreign = topics.length - garden.length
       if (topics.length === 0) {
-        return { message: '还没有主题 skill（0/' + cap.cap + '）。', topics: [], count: 0, cap: cap.cap }
+        return { message: '还没有主题 skill（花园 0/' + cap.cap + '）。', topics: [], count: 0, total: 0, cap: cap.cap }
       }
-      const body = topics.map((t) => '- ' + t.slug + ' · ' + (t.description || '(没写说明)') + ' · ' + Math.round(t.bytes / 102.4) / 10 + 'KB').join('\n')
+      const body = topics.map((t) => '- ' + t.slug + ' · ' + (t.auto ? '花园' : '手写') + ' · ' + (t.lines || 0) + ' 行 · ' + Math.round(t.bytes / 102.4) / 10 + 'KB').join('\n')
       return {
-        message: '主题 ' + topics.length + '/' + cap.cap + '：\n' + body,
+        message: '花园主题 ' + garden.length + '/' + cap.cap + (foreign ? '（另有 ' + foreign + ' 个手写/外部，不占名额）' : '') + '：\n' + body,
         topics,
-        count: topics.length,
+        count: garden.length,
+        total: topics.length,
         cap: cap.cap,
       }
     },
@@ -152,7 +156,12 @@ export function apply(ctx) {
     output: text(),
     execute(args) {
       const slug = String((args && args.slug) || '').trim()
-      const topic = readTopic(slug)
+      let topic = null
+      try {
+        topic = readTopic(slug)
+      } catch (error) {
+        return { message: (error && error.message) || ('读不了这个主题：' + slug), found: false }
+      }
       if (!topic) return { message: '没有这个主题：' + slug + '。用 skillgarden_topics 看已有的。', found: false }
       return {
         message: '【' + slug + '】\n' + topic.text,
@@ -175,15 +184,27 @@ export function apply(ctx) {
       body: { type: 'string', description: '完整正文 markdown，以 # 标题开头' },
       dropped: { type: 'string', description: '可选。要删掉的旧硬事实，用 | 分隔；每条必须说明理由，否则合并校验不放行' },
       create: { type: 'boolean', description: '可选。新建主题时传 true（会检查 30 个上限）' },
+      adopt: { type: 'boolean', description: '可选。目标是手写 skill 时，传 true 表示接管（会写入 x-skillgarden 标记）；不传则拒写' },
+      replace: { type: 'boolean', description: '可选。旧正文不合模板、抽不到旧事实时，传 true 表示整篇重写并放弃合并校验' },
+      allowLines: { type: 'string', description: '可选。凭证扫描放行的行号（1 起，逗号分隔），只给"这就是示例"的行用' },
+      userConfirmed: { type: 'boolean', description: '可选。用户是否已经确认要写；会记进日志，方便回溯哪条没问过就写了' },
     }),
     output: text(),
-    execute(args) {
+    execute(args, exec) {
       const slug = String((args && args.slug) || '').trim()
       const body = String((args && args.body) || '')
       const create = args && args.create === true
       if (!isValidSlug(slug)) return { message: '主题名不合法：' + slug + '（只能 a-z0-9- ，最多 64 字）', ok: false }
 
       const existing = readTopic(slug)
+      // 手写 skill 默认不接管：文件在、frontmatter 里没有 x-skillgarden 标记 → 拒写。
+      if (existing && !existing.managed && args.adopt !== true) {
+        return {
+          message: '这个 skill 是手写的（frontmatter 里没有 x-skillgarden 标记），我不会覆盖它。确认要接管就传 adopt:true；想另建一个主题就换个 slug。',
+          ok: false,
+          needsAdopt: true,
+        }
+      }
       const cap = capState()
       if (!existing) {
         if (!create) return { message: '这个主题还不存在：' + slug + '。确认要新建就加 create:true。', ok: false }
@@ -198,18 +219,32 @@ export function apply(ctx) {
         }
       }
 
-      const secret = scanSecrets(body)
+      const allowLines = String((args && args.allowLines) || '').split(/[,，\s]+/).map(Number).filter((n) => Number.isFinite(n) && n > 0)
+      const secret = scanSecrets(body, { allowLines })
       if (!secret.ok) {
-        const where = secret.hits.map((h) => '第 ' + h.line + ' 行（' + h.label + '）').join('、')
-        return { message: '拒写：正文里有凭证或内网地址——' + where + '。改成占位符（比如 $NPM_TOKEN）再写。', ok: false, secretHits: secret.hits }
+        const where = secret.blocking.map((h) => '第 ' + h.line + ' 行（' + h.label + '）').join('、')
+        return {
+          message: '拒写：正文里有凭证——' + where + '。改成占位符（比如 $NPM_TOKEN）再写；如果那行本来就是示例，把行号传进 allowLines。',
+          ok: false,
+          secretHits: secret.hits,
+        }
       }
 
       const shape = validateBody(body)
       if (!shape.ok) return { message: '模板不合格：\n- ' + shape.errors.join('\n- '), ok: false }
 
       if (existing) {
+        // 旧正文本身不合模板（没有 ## 硬事实）时，checkMerge 会抽到 0 条旧事实 —— 等于放行任何覆盖。
+        const oldShape = validateBody(existing.body)
+        if (!oldShape.ok && args.replace !== true) {
+          return {
+            message: '旧正文不合模板（' + oldShape.errors.join('；') + '），合并校验抽不到旧事实，等于放行整篇覆盖。确认整篇重写就传 replace:true；不想覆盖就先把它补成模板。',
+            ok: false,
+            needsReplace: true,
+          }
+        }
         const dropped = String((args && args.dropped) || '').split('|').map((s) => s.trim()).filter(Boolean)
-        const merge = checkMerge(existing.body, body, dropped)
+        const merge = oldShape.ok ? checkMerge(existing.body, body, dropped) : { ok: true, missing: [] }
         if (!merge.ok) {
           const lost = merge.missing.map((m) => '"' + m.key + '"').join('、')
           return {
@@ -223,12 +258,20 @@ export function apply(ctx) {
       const written = writeTopic(slug, {
         description: (args && args.description) || (existing && existing.data.description) || '',
         whenToUse: (args && args.whenToUse) || (existing && existing.data.whenToUse) || '',
-      }, body, { auto: true, action: existing ? 'merge' : 'create' })
+      }, body, {
+        auto: true,
+        adopt: args.adopt === true,
+        userConfirmed: args.userConfirmed === true,
+        action: existing ? 'merge' : 'create',
+      })
 
-      signals.consume(lastAgent)
+      // 多代理并发时按 exec.agent 清信号；全局 lastAgent 只是兜底。
+      signals.consume((exec && exec.agent) || lastAgent)
       const after = capState()
       return {
-        message: (existing ? '已并入【' + slug + '】' : '已新建【' + slug + '】') + '：' + written.file + '\n主题数 ' + after.count + '/' + after.cap +
+        message: (existing ? '已并入【' + slug + '】' : '已新建【' + slug + '】') + '：' + written.file + '\n花园主题数 ' + after.count + '/' + after.cap +
+          (args.userConfirmed === true ? '' : '\n注意：这次没有带 userConfirmed:true —— 如果没问过用户就写了，日志里会留痕。') +
+          (secret.warnings.length ? '\n提醒（不拦）：' + secret.warnings.map((h) => '第 ' + h.line + ' 行 ' + h.label).join('、') : '') +
           (shape.warnings.length ? '\n提醒：' + shape.warnings.join('；') : ''),
         ok: true,
         file: written.file,

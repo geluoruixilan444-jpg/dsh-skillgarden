@@ -5,7 +5,7 @@ import { join } from 'node:path'
 
 import { parseFrontmatter, stringifyFrontmatter, validateBody, checkMerge, factsOf, factKey } from '../lib/template.js'
 import { scanSecrets } from '../lib/secrets.js'
-import { readConfig, writeConfig, listTopics, readTopic, writeTopic, removeTopic, capState, listTrash, restoreTopic, recentLog, appendLog } from '../lib/store.js'
+import { readConfig, writeConfig, listTopics, readTopic, writeTopic, removeTopic, capState, listTrash, restoreTopic, recentLog, appendLog, isValidSlug } from '../lib/store.js'
 import { createSignalTracker } from '../lib/detect.js'
 import { nudgeText } from '../lib/prompt.js'
 import { apply, isLocalRequest } from '../index.js'
@@ -617,6 +617,17 @@ test('open 非法 slug 返回友好错误而不是抛', () => {
   })
   const r = tools.skillgarden_open.execute({ slug: '../etc/passwd' })
   assert.equal(r.found, false)
+})
+
+
+test('slug 规则与宿主一致：拒 foo--bar / trailing-', () => {
+  assert.equal(isValidSlug('video-watching'), true)
+  assert.equal(isValidSlug('a1-b2'), true)
+  assert.equal(isValidSlug('foo--bar'), false)
+  assert.equal(isValidSlug('trailing-'), false)
+  assert.equal(isValidSlug('-leading'), false)
+  assert.equal(isValidSlug('ok-'), false)
+  assert.equal(isValidSlug('a'.repeat(65)), false)
 })
 
 rmSync(home, { recursive: true, force: true })

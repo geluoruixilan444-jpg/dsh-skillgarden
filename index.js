@@ -214,7 +214,8 @@ export function apply(ctx) {
       if (!existing) {
         if (!create) return { message: '这个主题还不存在：' + slug + '。确认要新建就加 create:true。', ok: false }
         if (cap.atCap) {
-          const listing = listTopics().map((t) => t.slug).join('、') || '(空)'
+          // 只列花园自己的：手写的不占名额，列进来会变成「31 个/上限 30」的错觉。
+          const listing = listTopics().filter((t) => t.auto).map((t) => t.slug).join('、') || '(空)'
           return {
             message: '已经有 ' + cap.count + ' 个主题，到上限 ' + cap.cap + ' 了：这次只能并入已有主题，或者先让用户挑一个删掉（skillgarden_remove）。现有主题：' + listing,
             ok: false,

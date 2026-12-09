@@ -40,18 +40,25 @@ function errorDetail(result) {
 
 const signals = createSignalTracker()
 let lastAgent = null
+const registerErrors = []
 
 // 调用对象的摘要：命令 / URL / 路径 / 查询词的前 60 字。
 // 只记工具名时，模型分不清"失败那次和成功那次是不是同一件事"。
-const BRIEF_KEYS = ['command', 'script_path', 'url', 'file_path', 'path', 'file', 'query', 'slug', 'name', 'pattern', 'glob', 'prompt', 'nodeId', 'id']
+// 不带 prompt：子任务提示词是最像指令的一段外部文本，而这段摘要会进 system 段。
+const BRIEF_KEYS = ['command', 'script_path', 'url', 'file_path', 'path', 'file', 'query', 'slug', 'name', 'pattern', 'glob', 'nodeId', 'id']
 
 function briefOf(exec) {
   const args = exec && (exec.args || exec.input || exec.arguments)
   if (!args || typeof args !== 'object') return ''
-  const flat = (v) => String(v).replace(/\s+/g, ' ').trim().slice(0, 60)
+  // 40 字、去掉控制字符：这段字之后会拼进系统提示，外部可控内容不能占太多位置。
+  const flat = (v) => String(v).replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 40)
   for (const key of BRIEF_KEYS) {
     const value = args[key]
-    if (typeof value === 'string' && value.trim()) return flat(value)
+    if (typeof value !== 'string' || !value.trim()) continue
+    if (key === 'url') {
+      try { return flat(new URL(value).host) } catch { return flat(value) }
+    }
+    return flat(value)
   }
   const keys = Object.keys(args)
   if (!keys.length) return ''
@@ -88,8 +95,12 @@ function nearbyTopics(slug, description) {
     .map((x) => x.topic)
 }
 
+// 宿主的 output schema 只认 object/array/string/number/integer/boolean/null，
+// 没有 "json" 这个 type —— 写成 { type: 'json' } 会在 register 时抛，四个工具一个都注册不上，
+// 而异常被下面的 catch 吞成一行日志：插件看起来正常，模型那边根本没有这些工具。
+// 空对象是宿主认可的"注解型 schema（不约束）"。
 function text() {
-  return { schema: { type: 'json' }, render: (_args, v) => [{ type: 'text', text: v.message }] }
+  return { schema: {}, render: (_args, v) => [{ type: 'text', text: v.message }] }
 }
 
 // 参数表：宿主 tools.register 收的是 JSON Schema。
@@ -114,9 +125,11 @@ export function apply(ctx) {
     const decision = await next()
     try {
       if (!exec || !exec.agent) return decision
-      if (exec.parent !== undefined) return decision
+      // 以前按 exec.parent 过滤：PTC 模式下每个真实工具调用都带 parent，
+      // 等于把全部信号丢光，只剩最外层的 run_code —— 功能实际是关着的。
+      // 现在反过来：只跳过 run_code 这个外壳（它的成败不代表路线）。
       const tool = String(exec.name || '')
-      if (!tool) return decision
+      if (!tool || tool === 'run_code') return decision
       // 花园自己的工具永远成功，记进来只会平白多出一对"某某 → skillgarden_save"。
       if (tool.startsWith('skillgarden_')) return decision
       const families = readConfigCached().families
@@ -152,6 +165,9 @@ export function apply(ctx) {
       const section = {
         name: SECTION_NAME,
         order: SECTION_ORDER,
+        // 宿主默认会对段文本做 {{变量}} 插值，变量不存在就抛，整个 step 挂掉。
+        // 提醒里带的是命令原文，跑一次 jinja/Vue 模板就可能出现 {{...}}。
+        interpolate: false,
         text: nudgeText({
           pairs: signal.pairs,
           count: cap.count,
@@ -175,7 +191,9 @@ export function apply(ctx) {
     const run = () => {
       try { ctx.tools.register(factory()) } catch (error) {
         if (/duplicate/i.test(String(error && error.message))) return
-        logger.error('[dsh-skillgarden] ' + label + ' 注册失败: ' + (error && error.message))
+        // 注册失败必须留得下证据：宿主 schema 一变，表现就是"安静地少几个工具"。
+        registerErrors.push({ tool: label, message: String((error && error.message) || error), at: new Date().toISOString() })
+        logger.error('[dsh-skillgarden] ' + label + ' 注册失败: ' + ((error && error.stack) || (error && error.message) || error))
       }
     }
     if (typeof ctx.inject === 'function') {
@@ -243,11 +261,10 @@ export function apply(ctx) {
       description: { type: 'string', description: '一句话说明：什么任务该加载这个 skill' },
       whenToUse: { type: 'string', description: '更具体的触发条件' },
       body: { type: 'string', description: '完整正文 markdown，以 # 标题开头' },
-      dropped: { type: 'string', description: '可选。要删掉的旧硬事实，用 | 分隔；每条必须说明理由，否则合并校验不放行' },
+      dropped: { type: 'string', description: '可选。要删掉的旧硬事实，**每条一行**，格式：旧锚点|为什么删。没写理由的不算数' },
       create: { type: 'boolean', description: '可选。新建主题时传 true（会检查 30 个上限）' },
       adopt: { type: 'boolean', description: '可选。目标是手写 skill 时，传 true 表示接管（会写入 x-skillgarden 标记）；不传则拒写' },
       replace: { type: 'boolean', description: '可选。旧正文不合模板、抽不到旧事实时，传 true 表示整篇重写并放弃合并校验' },
-      allowLines: { type: 'string', description: '可选。凭证扫描放行的行号（1 起，逗号分隔），只给"这就是示例"的行用' },
       userConfirmed: { type: 'boolean', description: '必填。只有用户明确说过要写（或已经同意）时才传 true；不传会被拒写。' },
     }),
     output: text(),
@@ -273,7 +290,7 @@ export function apply(ctx) {
           // 只列花园自己的：手写的不占名额，列进来会变成「31 个/上限 30」的错觉。
           const listing = listTopics().filter((t) => t.auto).map((t) => t.slug).join('、') || '(空)'
           return {
-            message: '已经有 ' + cap.count + ' 个主题，到上限 ' + cap.cap + ' 了：这次只能并入已有主题，或者先让用户挑一个删掉（skillgarden_remove）。现有主题：' + listing,
+            message: '已经有 ' + cap.count + ' 个主题，到上限 ' + cap.cap + ' 了：这次只能并入已有主题；要删也得先问用户挑哪个（skillgarden_remove 需要 userConfirmed:true）。现有主题：' + listing,
             ok: false,
             atCap: true,
             topics: listTopics(),
@@ -281,16 +298,21 @@ export function apply(ctx) {
         }
       }
 
-      const allowLines = String((args && args.allowLines) || '').split(/[,，\s]+/).map(Number).filter((n) => Number.isFinite(n) && n > 0)
-      const secret = scanSecrets(body, { allowLines })
-      if (!secret.ok) {
-        const where = secret.blocking.map((h) => '第 ' + h.line + ' 行（' + h.label + '）').join('、')
+      // description / whenToUse 也会进 frontmatter（宿主加载时读进上下文），一起扫。
+      const metaText = [args.description, args.whenToUse].map((v) => String(v == null ? '' : v)).filter(Boolean).join('\n')
+      const secret = scanSecrets(body)
+      const metaSecret = scanSecrets(metaText)
+      if (!secret.ok || !metaSecret.ok) {
+        const parts = []
+        if (!secret.ok) parts.push('正文第 ' + secret.blocking.map((h) => h.line + ' 行（' + h.label + '）').join('、'))
+        if (!metaSecret.ok) parts.push('说明/触发条件里（' + metaSecret.blocking.map((h) => h.label).join('、') + '）')
         return {
-          message: '拒写：正文里有凭证——' + where + '。改成占位符（比如 $NPM_TOKEN）再写；如果那行本来就是示例，把行号传进 allowLines。',
+          message: '拒写：' + parts.join('；') + ' 有凭证。改成占位符（$NPM_TOKEN、<token>）再写——真令牌没有"示例例外"，不能靠参数放行。',
           ok: false,
-          secretHits: secret.hits,
+          secretHits: secret.hits.concat(metaSecret.hits),
         }
       }
+      const secretWarnings = secret.warnings.concat(metaSecret.warnings)
 
       const shape = validateBody(body)
       if (!shape.ok) return { message: '模板不合格：\n- ' + shape.errors.join('\n- '), ok: false }
@@ -299,6 +321,7 @@ export function apply(ctx) {
       // 没有 id 时，合并校验只能靠"加粗词/前 24 字"当锚点，一改措辞就断。
       const finalBody = assignFactIds(body)
 
+      let droppedList = []
       if (existing) {
         // 旧正文本身不合模板（没有 ## 硬事实）时，checkMerge 会抽到 0 条旧事实 —— 等于放行任何覆盖。
         const oldShape = validateBody(existing.body)
@@ -310,8 +333,9 @@ export function apply(ctx) {
           }
         }
         const droppedRaw = String((args && args.dropped) || '')
-        const dropped = (droppedRaw.includes('\n') ? droppedRaw.split(/\r?\n/) : droppedRaw.split('|')).map((s) => s.trim()).filter(Boolean)
-        const merge = oldShape.ok ? checkMerge(existing.body, finalBody, dropped) : { ok: true, missing: [] }
+        // 每条一行：'|' 在条目内部是"锚点|理由"的分隔符，所以不能拿它分条。
+        droppedList = droppedRaw.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)
+        const merge = oldShape.ok ? checkMerge(existing.body, finalBody, droppedList) : { ok: true, missing: [] }
         if (!merge.ok) {
           const lost = merge.missing.map((m) => '"' + m.key + '"' + (m.id ? '（id ' + m.id + '）' : '')).join('、')
           return {
@@ -349,6 +373,8 @@ export function apply(ctx) {
         userConfirmed: args.userConfirmed === true,
         action: existing ? 'merge' : 'create',
         signals: signals.peek(agent),
+        // 哪几条旧事实被"批准删除"也要留痕：以前 dropped 完全不落盘，事后查不出谁被抹掉。
+        dropped: droppedList,
       })
 
       // exec.agent 与 lastAgent 可能不是同一个实例，两个都清，避免"装了但从来不提醒"。
@@ -361,7 +387,7 @@ export function apply(ctx) {
         message: (existing ? '已并入【' + slug + '】' : '已新建【' + slug + '】') + '：' + written.file + '\n花园主题数 ' + after.count + '/' + after.cap +
           (!existing && nearby.length ? '\n这几个主题跟它像，下次该并进去而不是另开：' + nearby.map((t) => t.slug).join('、') : '') +
           (!existing && after.nearCap && !after.atCap ? '\n已经 ' + after.count + '/' + after.cap + ' 了：下一个任务先看能不能并进已有主题。' : '') +
-          (secret.warnings.length ? '\n提醒（不拦）：' + secret.warnings.map((h) => '第 ' + h.line + ' 行 ' + h.label).join('、') : '') +
+          (secretWarnings.length ? '\n提醒（不拦）：' + secretWarnings.map((h) => '第 ' + h.line + ' 行 ' + h.label).join('、') : '') +
           (shape.warnings.length ? '\n提醒：' + shape.warnings.join('；') : ''),
         ok: true,
         file: written.file,
@@ -376,13 +402,24 @@ export function apply(ctx) {
 
   register('skillgarden_remove', () => ({
     name: 'skillgarden_remove',
-    description: '把一个主题 skill 移进回收站（不真删，文件改名到 ~/.dsh/skillgarden/trash）。只在用户明确说删的时候用；到了上限要腾位置也走这个。',
+    description: '把一个主题 skill 移进回收站（不真删，文件改名到 ~/.dsh/skillgarden/trash）。只在用户明确说要删的时候用；没带 userConfirmed:true 会拒删并返回一句问用户的话。到了上限也不能自己删了腾位置——先问用户删哪个。',
     parameters: params({
       slug: { type: 'string', description: '要移除的主题名' },
+      userConfirmed: { type: 'boolean', description: '必填。只有用户明确说要删时才传 true；不传会被拒绝。' },
     }),
     output: text(),
     execute(args) {
       const slug = String((args && args.slug) || '').trim()
+      // 删除也是破坏性操作：上限那条路以前只说"清理一个"，等于允许模型自己挑一个删掉。
+      if (args.userConfirmed !== true) {
+        const ask = '要删掉《' + slug + '》吗？会移进回收站，之后还能恢复。'
+        return {
+          ok: false,
+          needsConfirm: true,
+          askUser: ask,
+          message: '没有带 userConfirmed:true，所以没删。\n把下面这句原样问给用户，用户同意后再带 userConfirmed:true 调一次：\n「' + ask + '」',
+        }
+      }
       const result = removeTopic(slug)
       if (result.foreign) return { message: '这个 skill 不是技能花园写的（可能是你手写或别的插件装的），我不动它。要删请手动处理：' + slug, ok: false }
       if (!result.removed) return { message: '没有这个主题：' + slug, ok: false }
@@ -412,9 +449,39 @@ export function apply(ctx) {
   }
 }
 
+// 上限 64KB：这些接口只收一个小 JSON。没有上限时，任何能连上端口的进程
+// POST 一个 GB 级 body 就能把承载 GUI 与会话的进程内存打满。
+const MAX_BODY = 64 * 1024
+
 async function readBody(req) {
+  // 没有读超时的话，发完头只写几个字节就能把一个 handler 永远挂住；
+  // 上限只在字节真的到达时才触发，管不了这种。
+  const socket = req.socket
+  if (socket && typeof socket.setTimeout === 'function') {
+    socket.setTimeout(5000, () => { try { req.destroy() } catch { /* 已经断了 */ } })
+  }
+  const type = String(req.headers['content-type'] || '')
+  if (type && !/^application\/json\b/i.test(type)) {
+    const error = new Error('content-type must be application/json')
+    error.code = 'EBADTYPE'
+    throw error
+  }
   const chunks = []
-  for await (const chunk of req) chunks.push(chunk)
+  let size = 0
+  for await (const chunk of req) {
+    size += chunk.length
+    if (size > MAX_BODY) {
+      const error = new Error('body too large')
+      error.code = 'ETOOLARGE'
+      throw error
+    }
+    chunks.push(chunk)
+  }
+  if (req.complete === false && req.destroyed) {
+    const error = new Error('body timeout')
+    error.code = 'ETIMEDOUT'
+    throw error
+  }
   return Buffer.concat(chunks).toString('utf8')
 }
 
@@ -423,42 +490,105 @@ function json(res, status, value) {
   res.end(JSON.stringify(value))
 }
 
-// 只读全文的接口收得更紧：本机直连，或同源（手机用局域网地址打开 GUI）。
-// 同一 WiFi 下的其它设备不该能读到所有 skill 正文。
+// 判"谁在请求"用**连接的对端地址**，不用 Host 头。
+// 以前用 Host 头的正则判内网段，'10.evil.com' 这种域名也能命中；Host 还能随手伪造。
+// 现在 Host 只做格式校验（必须是 IP 字面量），挡掉 DNS rebinding：绑到 192.168.x 的域名
+// 会让 Host 和 Origin 一起变成域名，浏览器就绕过了"同源"。
+const IPV4_RE = /^\d{1,3}(?:\.\d{1,3}){3}$/
+
+function isIpv4(s) {
+  return IPV4_RE.test(s) && s.split('.').every((n) => Number(n) <= 255)
+}
+
+export function isIpLiteralHost(host) {
+  const raw = String(host || '').trim().toLowerCase()
+  if (!raw) return false
+  // localhost 不是 rebinding 能用的名字（它只会解析到本机），放行；
+  // 但要在对端也是本机时才认，见 isLocalRequest / isSameOriginOrLoopback。
+  if (/^localhost(?::\d+)?$/.test(raw)) return true
+  if (raw.startsWith('[')) {
+    const end = raw.indexOf(']')
+    if (end < 0) return false
+    const inner = raw.slice(1, end)
+    if (!/^[0-9a-f:.]+$/.test(inner)) return false
+    // [::1] / [::ffff:127.0.0.1] 才算本机；其它 IPv6 字面量也放行（局域网 IPv6 面板）。
+    return inner.includes(':')
+  }
+  const head = raw.replace(/:\d+$/, '')
+  return isIpv4(head)
+}
+
+function peerAddress(req) {
+  const socket = req && req.socket
+  const addr = (socket && (socket.remoteAddress || (socket.socket && socket.socket.remoteAddress))) || ''
+  return String(addr).replace(/^::ffff:/i, '')
+}
+
+export function isLoopbackPeer(req) {
+  const addr = peerAddress(req)
+  return addr === '127.0.0.1' || addr === '::1' || addr === '[::1]'
+}
+
+function isPrivatePeer(req) {
+  const addr = peerAddress(req)
+  if (!isIpv4(addr)) return false
+  return /^10\./.test(addr) || /^192\.168\./.test(addr) || /^172\.(1[6-9]|2\d|3[01])\./.test(addr) || addr === '127.0.0.1'
+}
+
+// 兼容旧名字：只认"本机"。
 export function isLoopbackHost(host) {
   return /^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i.test(String(host || ''))
 }
 
-export function isSameOriginOrLoopback(req) {
-  const host = String(req.headers.host || '')
-  const origin = req.headers.origin
-  if (origin) {
-    try {
-      return new URL(origin).host === host
-    } catch {
-      return false
-    }
-  }
-  return isLoopbackHost(host)
-}
-
+// 只读接口：本机直连，或内网直连（手机用局域网地址打开 GUI）。
+// Host 必须是 IP 字面量；带 Origin 时必须与 Host 同源。
 export function isLocalRequest(req) {
   const host = String(req.headers.host || '')
-  const hostname = host.split(':')[0]
-  const loopback = isLoopbackHost(host)
+  if (!isIpLiteralHost(host)) return false
+  // Host 写 localhost 只可能是本机浏览器；别人用这个 Host 找上门不是合法的局域网访问。
+  if (/^localhost(?::\d+)?$/i.test(host) && !isLoopbackPeer(req)) return false
   const origin = req.headers.origin
-  // 带 Origin 的请求（跨站 POST 一定带）：只认同源。
-  // 手机用局域网地址打开 GUI 时，Origin 也是那个局域网地址，这里放行。
   if (origin) {
     try {
-      return new URL(origin).host === host
+      if (new URL(origin).host !== host) return false
     } catch {
       return false
     }
   }
-  // 无 Origin 的 GET：本机直连放行；其余（局域网直接请求）也放行，
-  // 因为这些接口只读、不含凭证——挡死的代价是手机端面板整块坏掉。
-  return loopback || /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|\[::1\])/.test(hostname)
+  return isLoopbackPeer(req) || isPrivatePeer(req)
+}
+
+// 读全文：本机直连，或同源（手机面板从同一个局域网地址取）。
+export function isSameOriginOrLoopback(req) {
+  const host = String(req.headers.host || '')
+  if (!isIpLiteralHost(host)) return false
+  if (/^localhost(?::\d+)?$/i.test(host) && !isLoopbackPeer(req)) return false
+  if (isLoopbackPeer(req)) return true
+  const origin = req.headers.origin
+  if (!origin) return false
+  try {
+    return new URL(origin).host === host
+  } catch {
+    return false
+  }
+}
+
+// 改状态的接口（恢复、开关、屏蔽名单）：必须是同源请求。
+// 浏览器发 POST 一定带 Origin，所以手机面板照旧能用；
+// 而 curl 那种不带 Origin 的裸请求（Host 随手就能伪造）过不去。
+// 改状态只给本机：手机面板能看、不能改。
+// 同 WiFi 的设备和你在同一网段，靠 Host/Origin 分不出来它们——只能靠"是不是本机"。
+export function isSameOriginWrite(req) {
+  const host = String(req.headers.host || '')
+  if (!isIpLiteralHost(host)) return false
+  if (!isLoopbackPeer(req)) return false
+  const origin = req.headers.origin
+  if (!origin) return false
+  try {
+    return new URL(origin).host === host
+  } catch {
+    return false
+  }
 }
 
 async function handleWeb(req, res) {
@@ -480,9 +610,13 @@ async function handleWeb(req, res) {
         nearCap: cap.nearCap,
         // 绝对路径只给本机：手机用局域网地址打开时，同 WiFi 的别人也能 GET /state.json。
         // 主题名他们能猜到也不值钱，但把这台机器的目录结构发出去没有必要。
-        skillsDir: isLoopbackHost(req.headers.host) ? paths().skillsDir : undefined,
+        skillsDir: isLoopbackPeer(req) ? paths().skillsDir : undefined,
         trash: listTrash(),
-        log: recentLog(10),
+        // 日志原样返回会把回收站的绝对路径和信号里的命令/URL 一起漏给局域网；
+        // 面板只用到 action/slug/at，别的字段不出这个进程。
+        log: recentLog(10).map((entry) => ({ at: entry.at, action: entry.action, slug: entry.slug })),
+        // 工具注册失败时面板能显示出来，不然只能翻日志。
+        registerErrors,
       })
     }
     if (pathname === ROUTE + '/topic.json' && req.method === 'GET') {
@@ -496,8 +630,12 @@ async function handleWeb(req, res) {
       return json(res, 200, { trash: listTrash() })
     }
     if (pathname === ROUTE + '/restore' && req.method === 'POST') {
+      if (!isSameOriginWrite(req)) return json(res, 403, { error: 'loopback same-origin only' })
       const raw = await readBody(req)
       const payload = raw ? JSON.parse(raw) : {}
+      if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+        return json(res, 400, { error: 'body must be a JSON object' })
+      }
       const result = restoreTopic(payload.file)
       if (!result.ok) {
         const why = result.reason === 'exists' ? '那个主题已经存在了，先处理掉再恢复' : '回收站里找不到这个文件'
@@ -506,8 +644,12 @@ async function handleWeb(req, res) {
       return json(res, 200, { ok: true, slug: result.slug })
     }
     if (pathname === ROUTE + '/config' && req.method === 'POST') {
+      if (!isSameOriginWrite(req)) return json(res, 403, { error: 'loopback same-origin only' })
       const raw = await readBody(req)
       const patch = raw ? JSON.parse(raw) : {}
+      if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+        return json(res, 400, { error: 'body must be a JSON object' })
+      }
       const allowed = {}
       if (typeof patch.enabled === 'boolean') allowed.enabled = patch.enabled
       if (Array.isArray(patch.blocked)) {
@@ -518,6 +660,11 @@ async function handleWeb(req, res) {
     }
     return json(res, 404, { error: 'not found' })
   } catch (error) {
+    const code = error && error.code
+    if (code === 'ETOOLARGE') return json(res, 413, { error: 'body too large' })
+    if (code === 'ETIMEDOUT') return json(res, 408, { error: 'body timeout' })
+    if (code === 'EBADTYPE') return json(res, 415, { error: 'content-type must be application/json' })
+    if (error instanceof SyntaxError) return json(res, 400, { error: 'invalid json' })
     return json(res, 500, { error: String((error && error.message) || error) })
   }
 }

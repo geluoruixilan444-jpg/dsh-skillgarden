@@ -61,7 +61,8 @@ window.__ModuleLoader__.load({
 
     function readJson(url) {
       return fetch(url, { cache: 'no-store' }).then(
-        function (res) { if (!res.ok) throw new Error('HTTP ' + res.status); return res.json() },
+        // 抛在第一段是进返回 promise 的，没人接 → 面板空白、loading 不清。
+    function (res) { if (!res.ok) return { error: 'HTTP ' + res.status }; return res.json() },
         function (error) { return { error: String((error && error.message) || error) } },
       )
     }
@@ -134,6 +135,8 @@ window.__ModuleLoader__.load({
           if (data && data.error) setError(data.error)
           else setError('')
           setState(data)
+          // 正文可能在对话里被改过：不清缓存的话，"看全文"会一直显示旧内容。
+          setCache({})
           setLoading('')
         })
       }, [])
@@ -349,7 +352,9 @@ window.__ModuleLoader__.load({
               style: S.btn,
               onClick: function () {
                 var slug = String(newSlug || '').trim()
-                if (!/^[a-z0-9][a-z0-9-]{0,63}$/.test(slug)) { setError('主题名只能是 a-z0-9- 的小写，最多 64 字'); return }
+                // 与 store.js 的 SLUG_RE 保持一致：a--b、trailing- 这类服务端会直接丢掉，
+                // 前端放过就会"看起来加了、其实没加"。
+                if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug) || slug.length > 64) { setError('主题名只能是 a-z0-9- 的小写，不能有连续的 -，最多 64 字'); return }
                 if (blocked.indexOf(slug) >= 0) { setNewSlug(''); return }
                 push({ blocked: blocked.concat([slug]) })
                 setNewSlug('')

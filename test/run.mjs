@@ -8,7 +8,14 @@ import { scanSecrets } from '../lib/secrets.js'
 import { readConfig, writeConfig, listTopics, readTopic, writeTopic, removeTopic, capState, listTrash, restoreTopic, recentLog, appendLog, isValidSlug } from '../lib/store.js'
 import { createSignalTracker } from '../lib/detect.js'
 import { nudgeText } from '../lib/prompt.js'
-import { apply, isLocalRequest, isSameOriginOrLoopback, isLoopbackHost } from '../index.js'
+import { apply, isLocalRequest, isSameOriginOrLoopback, isLoopbackHost, isSameOriginWrite } from '../index.js'
+
+// 假请求：判"谁在请求"看的是连接对端（socket），不是 Host 头。
+function fakeReq(host, opts = {}) {
+  const headers = { host }
+  if (opts.origin) headers.origin = opts.origin
+  return { headers, socket: opts.peer ? { remoteAddress: opts.peer } : undefined }
+}
 import { mkdirSync, writeFileSync } from 'node:fs'
 
 const queue = []
@@ -247,7 +254,11 @@ test('execute 级：拒 token、能存、合并拦丢事实', () => {
     assert.equal(merged.ok, true)
     assert.equal(tools.skillgarden_open.execute({ slug: 'video-watching' }).found, true)
     assert.equal(tools.skillgarden_topics.execute().count, 1)
-    assert.equal(tools.skillgarden_remove.execute({ slug: 'video-watching' }).ok, true)
+    // 删除也要用户点头：不带 userConfirmed 会被拒
+    const noConfirm = tools.skillgarden_remove.execute({ slug: 'video-watching' })
+    assert.equal(noConfirm.ok, false)
+    assert.equal(noConfirm.needsConfirm, true)
+    assert.equal(tools.skillgarden_remove.execute({ slug: 'video-watching', userConfirmed: true }).ok, true)
     assert.equal(tools.skillgarden_topics.execute().count, 0)
   } finally {
     if (prevHome === undefined) delete process.env.DSH_HOME
@@ -272,11 +283,14 @@ test('手写的 skill 不许被花园删掉', () => {
 })
 
 test('HTTP 只认 loopback 同源', () => {
-  assert.equal(isLocalRequest({ headers: { host: '127.0.0.1:57312' } }), true)
-  assert.equal(isLocalRequest({ headers: { host: '127.0.0.1:57312', origin: 'http://127.0.0.1:57312' } }), true)
-  assert.equal(isLocalRequest({ headers: { host: '127.0.0.1:57312', origin: 'https://evil.example' } }), false)
-  assert.equal(isLocalRequest({ headers: { host: '192.168.1.9:57312' } }), true)
-  assert.equal(isLocalRequest({ headers: { host: 'dsh.example.com' } }), false)
+  assert.equal(isLocalRequest(fakeReq('127.0.0.1:57312', { peer: '127.0.0.1' })), true)
+  assert.equal(isLocalRequest(fakeReq('127.0.0.1:57312', { peer: '127.0.0.1', origin: 'http://127.0.0.1:57312' })), true)
+  assert.equal(isLocalRequest(fakeReq('127.0.0.1:57312', { peer: '127.0.0.1', origin: 'https://evil.example' })), false)
+  assert.equal(isLocalRequest(fakeReq('192.168.1.9:57312', { peer: '192.168.1.9' })), true)
+  assert.equal(isLocalRequest(fakeReq('dsh.example.com', { peer: '127.0.0.1' })), false)
+  // Host 头伪造 / DNS rebinding：连接对端是局域网，但 Host 不是 IP 字面量 → 拒
+  assert.equal(isLocalRequest(fakeReq('10.evil.com:57312', { peer: '192.168.1.9' })), false)
+  assert.equal(isLocalRequest(fakeReq('127.0.0.1:57312', { peer: '203.0.113.5' })), false)
 })
 
 
@@ -353,6 +367,7 @@ test('HTTP 路由：state / topic / trash / restore / config', async () => {
       const req = {
         url, method,
         headers: { host: '127.0.0.1:57312', origin: 'http://127.0.0.1:57312' },
+        socket: { remoteAddress: '127.0.0.1' },
         async *[Symbol.asyncIterator]() { if (body) yield Buffer.from(body, 'utf8') },
       }
       const res = { status: 0, payload: '', writeHead(s) { this.status = s }, end(t) { this.payload = String(t) } }
@@ -387,13 +402,13 @@ test('HTTP 路由：state / topic / trash / restore / config', async () => {
 
     // 手机用局域网地址打开 GUI 时能读到主题名，但不该拿到这台机器的绝对路径。
     const lanRes = { status: 0, payload: '', writeHead(s) { this.status = s }, end(t) { this.payload = String(t) } }
-    await handler({ url: '/dsh-skillgarden/state.json', method: 'GET', headers: { host: '192.168.1.9:57312' } }, lanRes)
+    await handler({ url: '/dsh-skillgarden/state.json', method: 'GET', headers: { host: '192.168.1.9:57312' }, socket: { remoteAddress: '192.168.1.9' } }, lanRes)
     assert.equal(lanRes.status, 200)
     assert.equal(JSON.parse(lanRes.payload).skillsDir, undefined, '局域网请求不给绝对路径')
 
     const crossRes = { status: 0, payload: '', writeHead(s) { this.status = s }, end(t) { this.payload = String(t) } }
     await handler(
-      { url: '/dsh-skillgarden/state.json', method: 'GET', headers: { host: '127.0.0.1:57312', origin: 'https://evil.example' } },
+      { url: '/dsh-skillgarden/state.json', method: 'GET', headers: { host: '127.0.0.1:57312', origin: 'https://evil.example' }, socket: { remoteAddress: '127.0.0.1' } },
       crossRes,
     )
     assert.equal(crossRes.status, 403, '跨站必须 403')
@@ -470,10 +485,27 @@ test('示例密码不再误伤', () => {
   assert.equal(scanSecrets('password = Tr0ub4dor&3').ok, false)
 })
 
-test('allowLines 能放行指定行', () => {
+test('真令牌没有"示例例外"，占位符写法不误伤', () => {
   const body = 'a\nnpm_TestTestTestTestTestTestTestTestTest\nb'
   assert.equal(scanSecrets(body).ok, false)
-  assert.equal(scanSecrets(body, { allowLines: [2] }).ok, true)
+  // 旧参数不再能放行：闸门的关闭方式不能印在闸门上
+  assert.equal(scanSecrets(body, { allowLines: [2] }).ok, false)
+  assert.equal(scanSecrets('_authToken=${NPM_TOKEN}').ok, true)
+  assert.equal(scanSecrets('password: <your-password>').ok, true)
+})
+
+test('认识的令牌形态都要拦住', () => {
+  const samples = [
+    'github_pat_11ABCDEFG0123456789_abcdefghijklmnop',
+    'glpat-AbCdEf1234567890abcdef',
+    'xoxb-1234567890-1234567890123-AbCdEfGhIjKl',
+    'AIzaSyD-1234567890abcdefghijklmnopqrstu',
+    // 拼出来而不是写成字面量：GitHub 的 push protection 会把像真的 Stripe key 拦下
+    'sk_' + 'live_' + 'T'.repeat(24),
+    'api_key = "a8f5f167f44f4964e6c998dee827110c"',
+    'Authorization: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U',
+  ]
+  for (const s of samples) assert.equal(scanSecrets(s).ok, false, '漏判：' + s)
 })
 
 test('同族工具之间不算换路线', () => {
@@ -509,9 +541,11 @@ test('以 shell 成功收尾要提高门槛', () => {
 test('dropped 只认精确匹配或显式通配', () => {
   const next = GOOD_BODY.replace('- **网页版要登录** —— 症状：播放器永远停在「视频数据加载中」。\n', '')
   assert.equal(checkMerge(GOOD_BODY, next, ['网页']).ok, false, '子串不能豁免')
-  assert.equal(checkMerge(GOOD_BODY, next, ['网页版要登录']).ok, true)
-  assert.equal(checkMerge(GOOD_BODY, next, ['网页版*']).ok, true)
-  assert.equal(checkMerge(GOOD_BODY, next, ['*']).ok, true)
+  assert.equal(checkMerge(GOOD_BODY, next, ['网页版要登录']).ok, false, '只列锚点不写理由不算')
+  assert.equal(checkMerge(GOOD_BODY, next, ['网页版要登录|2026-12 起网页版已能直接拿到 mp4']).ok, true)
+  assert.equal(checkMerge(GOOD_BODY, next, ['网页版*|整条过时了']).ok, true)
+  assert.equal(checkMerge(GOOD_BODY, next, ['*']).ok, false, '光写个星号不算，也要理由')
+  assert.equal(checkMerge(GOOD_BODY, next, ['*|整篇重写']).ok, true)
 })
 
 test('不认识的 frontmatter 键原样保留', () => {
@@ -545,10 +579,16 @@ test('不认识的 frontmatter 键原样保留', () => {
 })
 
 test('同源 LAN 放行、跨站拒绝', () => {
-  assert.equal(isLocalRequest({ headers: { host: '192.168.1.9:57312', origin: 'http://192.168.1.9:57312' } }), true)
-  assert.equal(isLocalRequest({ headers: { host: '192.168.1.9:57312' } }), true)
-  assert.equal(isLocalRequest({ headers: { host: '192.168.1.9:57312', origin: 'https://evil.example' } }), false)
-  assert.equal(isLocalRequest({ headers: { host: 'dsh.example.com' } }), false)
+  assert.equal(isLocalRequest(fakeReq('192.168.1.9:57312', { peer: '192.168.1.9', origin: 'http://192.168.1.9:57312' })), true)
+  assert.equal(isLocalRequest(fakeReq('192.168.1.9:57312', { peer: '192.168.1.9' })), true)
+  assert.equal(isLocalRequest(fakeReq('192.168.1.9:57312', { peer: '192.168.1.9', origin: 'https://evil.example' })), false)
+  assert.equal(isLocalRequest(fakeReq('dsh.example.com', { peer: '127.0.0.1' })), false)
+  // 改状态的接口只给本机：同网段的手机能看不能改（Host/Origin 都能自己写，分不出来）
+  assert.equal(isSameOriginWrite(fakeReq('192.168.1.9:57312', { peer: '192.168.1.9' })), false)
+  assert.equal(isSameOriginWrite(fakeReq('192.168.1.9:57312', { peer: '192.168.1.9', origin: 'http://192.168.1.9:57312' })), false)
+  assert.equal(isSameOriginWrite(fakeReq('127.0.0.1:57312', { peer: '127.0.0.1' })), false, '没有 Origin 的裸 POST 不行')
+  assert.equal(isSameOriginWrite(fakeReq('127.0.0.1:57312', { peer: '127.0.0.1', origin: 'http://127.0.0.1:57312' })), true)
+  assert.equal(isSameOriginWrite(fakeReq('localhost:57312', { peer: '127.0.0.1', origin: 'http://localhost:57312' })), true)
 })
 
 test('手写 skill 默认拒绝覆盖，adopt 才接管', () => {
@@ -639,10 +679,12 @@ test('slug 规则与宿主一致：拒 foo--bar / trailing-', () => {
 
 
 test('正文全文接口只认本机或同源', () => {
-  assert.equal(isSameOriginOrLoopback({ headers: { host: '127.0.0.1:57312' } }), true)
-  assert.equal(isSameOriginOrLoopback({ headers: { host: '192.168.1.9:57312' } }), false)
-  assert.equal(isSameOriginOrLoopback({ headers: { host: '192.168.1.9:57312', origin: 'http://192.168.1.9:57312' } }), true)
-  assert.equal(isSameOriginOrLoopback({ headers: { host: '192.168.1.9:57312', origin: 'https://evil.example' } }), false)
+  assert.equal(isSameOriginOrLoopback(fakeReq('127.0.0.1:57312', { peer: '127.0.0.1' })), true)
+  assert.equal(isSameOriginOrLoopback(fakeReq('192.168.1.9:57312', { peer: '192.168.1.9' })), false)
+  assert.equal(isSameOriginOrLoopback(fakeReq('192.168.1.9:57312', { peer: '192.168.1.9', origin: 'http://192.168.1.9:57312' })), true)
+  assert.equal(isSameOriginOrLoopback(fakeReq('192.168.1.9:57312', { peer: '192.168.1.9', origin: 'https://evil.example' })), false)
+  // rebinding：域名当 Host，即使 Origin 同源也拒
+  assert.equal(isSameOriginOrLoopback(fakeReq('evil.example:57312', { peer: '192.168.1.9', origin: 'http://evil.example:57312' })), false)
 })
 
 test('删除主题后不留空目录', () => {
@@ -741,7 +783,7 @@ test('信号带上对象摘要，模型才有判断材料', () => {
   const text = nudgeText({ pairs: signal.pairs, count: 1, cap: 30 })
   assert.ok(text.includes('bash(git clone'))
   assert.ok(text.includes('read(README.md)'))
-  assert.ok(text.includes('同一件事'), '要提醒先看两边是不是同一件事')
+  assert.ok(text.includes('同一个'), '要提醒先看两边动的是不是同一个东西')
 })
 
 test('提示过的旧信号不再堆着重复出现', () => {
@@ -790,6 +832,142 @@ test('回收站里 slug 末尾带数字也能恢复', () => {
     assert.equal(restoreTopic(file, sandbox).slug, 'topic-2')
     assert.notEqual(readTopic('topic-2', sandbox), null)
   } finally {
+    rmSync(sandbox, { recursive: true, force: true })
+  }
+})
+
+
+test('localhost 打开 GUI 也要能用', () => {
+  assert.equal(isLocalRequest(fakeReq('localhost:57312', { peer: '127.0.0.1' })), true)
+  assert.equal(isSameOriginOrLoopback(fakeReq('localhost:57312', { peer: '127.0.0.1' })), true)
+  assert.equal(isLocalRequest(fakeReq('localhost:57312', { peer: '192.168.1.9' })), false, '域名只认本机对端')
+})
+
+test('多段 ## 硬事实 全部受保护', () => {
+  const body = '## 硬事实\n- 甲（症状：a）\n\n## 步骤\n1. 做\n\n## 硬事实\n- 乙（症状：b）\n'
+  assert.equal(factsOf(assignFactIds(body)).length, 2)
+  const r = checkMerge(assignFactIds(body), '## 硬事实\n- 甲（症状：a）\n\n## 步骤\n1. 做\n')
+  assert.equal(r.ok, false, '第二段的事实删掉也要拦')
+  assert.ok(validateBody(body).warnings.some((w) => w.includes('硬事实')))
+})
+
+test('旧文件里的重复 id 不会让删除漏过去', () => {
+  const oldBody = '## 硬事实\n- 甲（症状：a）<!-- f:aaaaaa -->\n- 乙（症状：b）<!-- f:aaaaaa -->\n'
+  const newBody = '## 硬事实\n- 乙（症状：b）<!-- f:aaaaaa -->\n'
+  assert.equal(checkMerge(oldBody, newBody).ok, false)
+})
+
+test('冒号锚点也能在 dropped 里写清理由', () => {
+  const oldBody = '## 硬事实\n- 症状：curl 直连超时 <!-- f:f863c2 -->\n'
+  const r = checkMerge(oldBody, '## 硬事实\n- 别的（症状：x）\n', ['症状：curl 直连超时|换宿主后不再需要'])
+  assert.equal(r.ok, true)
+})
+
+test('块标量的 description 不会被写成两个键', () => {
+  const src = ['---', 'name: my-skill', 'description: |', '  多行说明：什么时候用', '  第二行', 'allowed-tools: Read', '---', GOOD_BODY].join('\n')
+  const parsed = parseFrontmatter(src)
+  assert.equal(parsed.data.description, '多行说明：什么时候用\n第二行')
+  const out = stringifyFrontmatter(Object.assign({}, parsed.data, { 'x-skillgarden': 'managed' }), parsed.body, parsed.extras)
+  assert.equal((out.match(/^description:/gm) || []).length, 1)
+  assert.equal(parseFrontmatter(out).data.description, '多行说明：什么时候用\n第二行')
+})
+
+test('YAML 保留标量会被引号包住', () => {
+  const out = stringifyFrontmatter({ name: 'x', description: 'true', whenToUse: '123' }, GOOD_BODY)
+  assert.ok(out.includes('description: "true"'))
+  assert.ok(out.includes('whenToUse: "123"'))
+})
+
+test('manifest 坏了不从空表覆盖，按文件标记重建', () => {
+  const sandbox = mkdtempSync(join(tmpdir(), 'skillgarden-manifest-'))
+  try {
+    writeTopic('alpha', { description: 'a' }, GOOD_BODY, { auto: true }, sandbox)
+    writeTopic('beta', { description: 'b' }, GOOD_BODY, { auto: true }, sandbox)
+    writeFileSync(join(sandbox, 'skillgarden', 'manifest.json'), '{"version":1,"topics":{"alpha"', 'utf8')
+    // 读坏表时重建：两套文件都带标记，都该继续算花园的
+    assert.equal(capState(sandbox).count, 2)
+    writeTopic('gamma', { description: 'c' }, GOOD_BODY, { auto: true }, sandbox)
+    assert.equal(capState(sandbox).count, 3)
+    assert.equal(removeTopic('alpha', sandbox).removed, true)
+  } finally {
+    rmSync(sandbox, { recursive: true, force: true })
+  }
+})
+
+test('Basic / URL 密码 / 跨行令牌都要拦', () => {
+  const basic = 'curl -H "Authorization: Basic ' + Buffer.from('admin:Pa55w0rd!').toString('base64') + '"'
+  assert.equal(scanSecrets(basic).ok, false)
+  assert.equal(scanSecrets('postgres://admin:Pa55w0rd!@db.internal:5432/x').ok, false)
+  assert.equal(scanSecrets('header bearer ' + 'A'.repeat(40)).ok, false)
+  assert.equal(scanSecrets('-----BEGIN ENCRYPTED PRIVATE KEY-----').ok, false)
+  assert.equal(scanSecrets('1. ghp_' + 'C'.repeat(10) + '\n   ' + 'C'.repeat(30)).ok, false)
+  assert.equal(scanSecrets('数据库密码: Pa55w0rd!').ok, false)
+  // 中文说明不该被当成密钥
+  assert.equal(scanSecrets('access_token: 这个值每次请求都必须带上否则接口返回401未授权错误').ok, true)
+})
+
+test('写日志带上被批准删除的事实', () => {
+  const sandbox = mkdtempSync(join(tmpdir(), 'skillgarden-logdrop-'))
+  const app = boot(sandbox)
+  try {
+    app.tools.skillgarden_save.execute({ slug: 'drop-topic', create: true, description: 'x', body: GOOD_BODY, userConfirmed: true })
+    const next = GOOD_BODY.replace('- **抓不到 mp4** —— 症状：HTML 里搜不到 mp4，只有 72KB 的壳。\n', '')
+    const r = app.tools.skillgarden_save.execute({ slug: 'drop-topic', userConfirmed: true, body: next, dropped: '抓不到 mp4|网页版已能直接拿到 mp4' })
+    assert.equal(r.ok, true)
+    const entry = recentLog(1, sandbox)[0]
+    assert.equal(entry.action, 'merge')
+    assert.deepEqual(entry.dropped, ['抓不到 mp4|网页版已能直接拿到 mp4'])
+  } finally {
+    app.done()
+    rmSync(sandbox, { recursive: true, force: true })
+  }
+})
+
+
+test('工具注册用宿主支持的 output schema（不能是 type:json）', () => {
+  const tools = {}
+  apply({
+    logger: { warn() {}, error() {} },
+    on() {},
+    inject(names, fn) { if (names.includes('webServer')) fn({ webServer: { register() {} }, effect: (f) => f() }); else fn() },
+    effect(fn) { return fn() },
+    tools: { register(t) { tools[t.name] = t } },
+  })
+  assert.equal(Object.keys(tools).length, 4)
+  for (const tool of Object.values(tools)) {
+    assert.equal(typeof tool.output.schema, 'object')
+    assert.notEqual(tool.output.schema.type, 'json')
+    assert.doesNotThrow(() => JSON.stringify(tool.output.schema))
+  }
+})
+
+test('PTC 子调用也进信号，提醒段关掉插值', async () => {
+  const sandbox = mkdtempSync(join(tmpdir(), 'skillgarden-ptc-'))
+  const prev = process.env.DSH_HOME
+  process.env.DSH_HOME = sandbox
+  try {
+    const hooks = {}
+    apply({
+      logger: { warn() {}, error() {} },
+      on(name, fn) { hooks[name] = fn },
+      inject(names, fn) { if (names.includes('webServer')) fn({ webServer: { register() {} }, effect: (f) => f() }); else fn() },
+      effect(fn) { return fn() },
+      tools: { register() {} },
+    })
+    const agent = { id: 'ptc' }
+    const next = async () => ({ ok: true })
+    // 带 parent 的子调用（PTC 里每个真实工具都长这样）
+    await hooks['tools/post-execute']({ name: 'read', agent, parent: { token: 'x' }, args: { file_path: 'a.md' } }, { isError: true, value: 'ENOENT' }, next)
+    await hooks['tools/post-execute']({ name: 'grep', agent, parent: { token: 'x' }, args: { pattern: 'foo' } }, { isError: false, value: 'ok' }, next)
+    const assembled = { sections: [], variables: {} }
+    await hooks['system-prompt/assemble']({}, { agent }, async () => assembled)
+    const section = assembled.sections.find((s) => String(s.name).includes('skillgarden'))
+    assert.ok(section, '应该注入提醒')
+    assert.ok(section.text.includes('read(a.md)'))
+    assert.equal(section.interpolate, false)
+  } finally {
+    if (prev === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = prev
     rmSync(sandbox, { recursive: true, force: true })
   }
 })

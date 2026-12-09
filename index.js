@@ -6,7 +6,7 @@
  * 并进对应的**主题 skill**（"视频观看方式"这种会长大的知识库），并且写完先问用户。
  *
  * 三个口子都来自宿主，不改内核：
- *   tools/post-execute     —— 记录"失败后换工具成功"的信号
+ *   tools/result           —— 记录"失败后换工具成功"的信号（含 PTC 子调用）
  *   system-prompt/assemble —— 有信号时注入一段提醒（没信号完全不注入）
  *   ctx.tools.register     —— 给模型 skillgarden_topics / open / save / remove
  */
@@ -41,6 +41,18 @@ function errorDetail(result) {
 const signals = createSignalTracker()
 let lastAgent = null
 const registerErrors = []
+
+// 自检计数：暴露在 /state.json 里。
+// "装了但一次都不提醒"这类故障看不出来，只能靠这些数对账：记录到了几条、提示发出几次、
+// 记信号时和注入时的 agent 是不是同一个。
+const stats = { records: 0, errors: 0, pairs: 0, nudges: 0, assembles: 0, lastTool: '', lastRecordAgent: null, lastAssembleAgent: null, agentMatched: null }
+const agentKeys = new WeakMap()
+let nextAgentKey = 1
+function agentKey(agent) {
+  if (!agent) return null
+  if (!agentKeys.has(agent)) agentKeys.set(agent, nextAgentKey++)
+  return agentKeys.get(agent)
+}
 
 // 调用对象的摘要：命令 / URL / 路径 / 查询词的前 60 字。
 // 只记工具名时，模型分不清"失败那次和成功那次是不是同一件事"。
@@ -137,23 +149,26 @@ export function apply(ctx) {
   }
 
   // ---------- 信号：失败 → 换工具成功 ----------
-  onEffect('tools/post-execute', async (exec, result, next) => {
-    const decision = await next()
+  // 用 tools/result（观察最终结果）而不是 tools/post-execute（那是个 waterfall，
+  // 只该用来改结果）。PTC 模式下每个真实工具调用都是 run_code 的子调用，
+  // waterfall 那条链上看不到它们，表现就是"插件装了、一次都不提醒"。
+  onEffect('tools/result', (exec, result) => {
     try {
-      if (!exec || !exec.agent) return decision
-      // 以前按 exec.parent 过滤：PTC 模式下每个真实工具调用都带 parent，
-      // 等于把全部信号丢光，只剩最外层的 run_code —— 功能实际是关着的。
-      // 现在反过来：只跳过 run_code 这个外壳（它的成败不代表路线）。
+      if (!exec || !exec.agent) return
       const tool = String(exec.name || '')
-      if (!tool || tool === 'run_code') return decision
+      if (!tool || tool === 'run_code') return
       // 花园自己的工具永远成功，记进来只会平白多出一对"某某 → skillgarden_save"。
-      if (tool.startsWith('skillgarden_')) return decision
+      if (tool.startsWith('skillgarden_')) return
       const families = readConfigCached().families
-      signals.record(exec.agent, tool, result && result.isError === true, errorDetail(result), briefOf(exec), families)
+      const isError = result && result.isError === true
+      signals.record(exec.agent, tool, isError, errorDetail(result), briefOf(exec), families)
+      stats.records++
+      if (isError) stats.errors++
+      stats.lastTool = tool
+      stats.lastRecordAgent = agentKey(exec.agent)
     } catch (error) {
       logger.warn('[dsh-skillgarden] 信号记录失败: ' + (error && error.message))
     }
-    return decision
   })
 
   // 宿主 emit 的 payload 是 { agent }，不是 agent 本身。
@@ -173,8 +188,13 @@ export function apply(ctx) {
       // 都取不到时退回 lastAgent —— 否则两处 key 不是同一实例，信号永远对不上。
       const agent = (context && (context.agent || context.scope)) || lastAgent
       if (agent) lastAgent = agent
+      stats.assembles++
+      stats.lastAssembleAgent = agentKey(agent)
+      stats.agentMatched = stats.lastRecordAgent != null && stats.lastRecordAgent === stats.lastAssembleAgent
       const signal = signals.take(agent)
       if (!signal) return assembled
+      stats.nudges++
+      stats.pairs = signal.pairs.length
       const cap = capState()
       const section = {
         name: SECTION_NAME,
@@ -660,6 +680,7 @@ async function handleWeb(req, res) {
         log: recentLog(10).map((entry) => ({ at: entry.at, action: entry.action, slug: entry.slug })),
         // 工具注册失败时面板能显示出来，不然只能翻日志。
         registerErrors,
+        stats,
       })
     }
     if (pathname === ROUTE + '/topic.json' && req.method === 'GET') {

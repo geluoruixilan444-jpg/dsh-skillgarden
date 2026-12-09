@@ -205,7 +205,7 @@ test('apply 注册四个工具和两个钩子', () => {
   }
   apply(fake)
   assert.deepEqual(tools.sort(), ['skillgarden_open', 'skillgarden_remove', 'skillgarden_save', 'skillgarden_topics'])
-  assert.ok(hooks.includes('tools/post-execute'))
+  assert.ok(hooks.includes('tools/result'))
   assert.ok(hooks.includes('system-prompt/assemble'))
 })
 
@@ -968,8 +968,8 @@ test('PTC 子调用也进信号，提醒段关掉插值', async () => {
     const agent = { id: 'ptc' }
     const next = async () => ({ ok: true })
     // 带 parent 的子调用（PTC 里每个真实工具都长这样）
-    await hooks['tools/post-execute']({ name: 'read', agent, parent: { token: 'x' }, args: { file_path: 'a.md' } }, { isError: true, value: 'ENOENT' }, next)
-    await hooks['tools/post-execute']({ name: 'grep', agent, parent: { token: 'x' }, args: { pattern: 'foo' } }, { isError: false, value: 'ok' }, next)
+    hooks['tools/result']({ name: 'read', agent, parent: { token: 'x' }, arguments: { file_path: 'a.md' } }, { isError: true, value: 'ENOENT' })
+    hooks['tools/result']({ name: 'grep', agent, parent: { token: 'x' }, arguments: { pattern: 'foo' } }, { isError: false, value: 'ok' })
     const assembled = { sections: [], variables: {} }
     await hooks['system-prompt/assemble']({}, { agent }, async () => assembled)
     const section = assembled.sections.find((s) => String(s.name).includes('skillgarden'))

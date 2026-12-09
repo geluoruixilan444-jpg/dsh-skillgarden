@@ -120,8 +120,24 @@ function params(spec) {
 export function apply(ctx) {
   const logger = ctx.logger || console
 
+  // 监听器和工具都要挂在自己的 fiber 上：直接 ctx.on / ctx.tools.register 不会随插件卸载摘掉
+  // （tools.register 挂在 ToolsService 自己的 fiber 上），结果是禁用后工具还能写盘、
+  // 重新启用时 duplicate 被吞、热重载后模型调的还是上一次的闭包。
+  const onEffect = (name, handler) => {
+    const run = () => {
+      const off = ctx.on(name, handler)
+      return typeof off === 'function' ? off : () => {}
+    }
+    try {
+      if (typeof ctx.effect === 'function') ctx.effect(run)
+      else run()
+    } catch (error) {
+      logger.warn('[dsh-skillgarden] 监听 ' + name + ' 失败: ' + (error && error.message))
+    }
+  }
+
   // ---------- 信号：失败 → 换工具成功 ----------
-  ctx.on('tools/post-execute', async (exec, result, next) => {
+  onEffect('tools/post-execute', async (exec, result, next) => {
     const decision = await next()
     try {
       if (!exec || !exec.agent) return decision
@@ -140,17 +156,15 @@ export function apply(ctx) {
     return decision
   })
 
-  if (typeof ctx.on === 'function') {
-    // 宿主 emit 的 payload 是 { agent }，不是 agent 本身。
-    ctx.on('agent/disposed', (payload) => {
-      const disposed = (payload && payload.agent) || payload
-      signals.clear(disposed)
-      if (disposed && lastAgent === disposed) lastAgent = null
-    })
-  }
+  // 宿主 emit 的 payload 是 { agent }，不是 agent 本身。
+  onEffect('agent/disposed', (payload) => {
+    const disposed = (payload && payload.agent) || payload
+    signals.clear(disposed)
+    if (disposed && lastAgent === disposed) lastAgent = null
+  })
 
   // ---------- 提示：只在有信号时注入 ----------
-  ctx.on('system-prompt/assemble', async (_assembly, context, next) => {
+  onEffect('system-prompt/assemble', async (_assembly, context, next) => {
     const assembled = await next()
     try {
       const cfg = readConfig()
@@ -189,18 +203,31 @@ export function apply(ctx) {
 
   // ---------- 工具 ----------
   const register = (label, factory) => {
+    // register 返回 disposer：交回 effect，插件卸载时工具才会一起走。
     const run = () => {
-      try { ctx.tools.register(factory()) } catch (error) {
-        if (/duplicate/i.test(String(error && error.message))) return
+      try {
+        const off = ctx.tools.register(factory())
+        return typeof off === 'function' ? off : () => {}
+      } catch (error) {
+        if (/duplicate/i.test(String(error && error.message))) return () => {}
         // 注册失败必须留得下证据：宿主 schema 一变，表现就是"安静地少几个工具"。
         registerErrors.push({ tool: label, message: String((error && error.message) || error), at: new Date().toISOString() })
         logger.error('[dsh-skillgarden] ' + label + ' 注册失败: ' + ((error && error.stack) || (error && error.message) || error))
+        return () => {}
+      }
+    }
+    const start = () => {
+      try {
+        if (typeof ctx.effect === 'function') ctx.effect(run)
+        else run()
+      } catch (error) {
+        logger.error('[dsh-skillgarden] ' + label + ' 注册失败: ' + ((error && error.message) || error))
       }
     }
     if (typeof ctx.inject === 'function') {
-      try { ctx.inject(['tools'], run); return } catch { /* 退回同步注册 */ }
+      try { ctx.inject(['tools'], start); return } catch { /* 退回同步注册 */ }
     }
-    run()
+    start()
   }
 
   register('skillgarden_topics', () => ({
@@ -387,9 +414,9 @@ export function apply(ctx) {
         dropped: droppedList,
       })
 
-      // exec.agent 与 lastAgent 可能不是同一个实例，两个都清，避免"装了但从来不提醒"。
+      // 只清真正写盘的这个 agent。以前顺手把 lastAgent 也清了：
+      // 父 agent 刚组装完、子 agent 接着写，清掉的是父 agent 还没展示过的信号。
       if (exec && exec.agent) signals.consume(exec.agent)
-      if (lastAgent) signals.consume(lastAgent)
       const after = capState()
       // 新建时顺手比一下已有主题：很多"新主题"其实是旧主题该长大的一块。
       const nearby = existing ? [] : nearbyTopics(slug, String((args && args.description) || ''))

@@ -1029,6 +1029,23 @@ test('read 失败改用 bash cat 现在也会提示（去掉 shell 门槛）', (
   assert.ok(tracker.take(agent))
 })
 
+
+test('卸载时工具和监听器一起摘掉', () => {
+  const disposers = []
+  const removed = []
+  const ctx = {
+    logger: { warn() {}, error() {} },
+    on() { return () => removed.push('hook') },
+    effect(fn) { const d = fn(); disposers.push(() => { if (typeof d === 'function') d() }); return () => {} },
+    inject(names, fn) { fn() },
+    tools: { register(t) { return () => removed.push(t.name) } },
+  }
+  apply(ctx)
+  for (const d of disposers) d()
+  assert.equal(removed.filter((x) => x.startsWith('skillgarden_')).length, 4, '四个工具都要有 disposer')
+  assert.ok(removed.filter((x) => x === 'hook').length >= 3, '三个监听器也要有 disposer')
+})
+
 let passed = 0
 const failures = []
 for (const [name, fn] of queue) {

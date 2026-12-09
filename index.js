@@ -24,6 +24,20 @@ export const inject = ['tools']
 
 export const ROUTE = '/dsh-skillgarden'
 
+function errorDetail(result) {
+  try {
+    const value = result && result.value
+    const err = (result && result.error) || (value && (value.error || value.message)) || value
+    if (!err) return ''
+    if (typeof err === 'string') return err.slice(0, 400)
+    const text = String(err.message || err.code || err.error || '')
+    if (text) return text.slice(0, 400)
+    return JSON.stringify(err).slice(0, 400)
+  } catch {
+    return ''
+  }
+}
+
 const signals = createSignalTracker()
 let lastAgent = null
 
@@ -54,7 +68,7 @@ export function apply(ctx) {
     try {
       if (!exec || !exec.agent) return decision
       if (exec.parent !== undefined) return decision
-      signals.record(exec.agent, String(exec.name), result && result.isError === true)
+      signals.record(exec.agent, String(exec.name), result && result.isError === true, errorDetail(result))
     } catch (error) {
       logger.warn('[dsh-skillgarden] 信号记录失败: ' + (error && error.message))
     }

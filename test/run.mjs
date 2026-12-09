@@ -411,6 +411,44 @@ test('手写的 skill 不占 30 个名额', () => {
   }
 })
 
+
+test('单次网络抖动不算换路线，抖两次才算', () => {
+  const tracker = createSignalTracker()
+  const agent = { id: 'net' }
+  tracker.record(agent, 'read', true, 'read ECONNRESET 连接被重置')
+  tracker.record(agent, 'pwsh', false)
+  assert.equal(tracker.take(agent), null)
+  tracker.record(agent, 'read', true, 'read ECONNRESET 连接被重置')
+  tracker.record(agent, 'pwsh', false)
+  const s = tracker.take(agent)
+  assert.ok(s)
+  assert.equal(s.pairs.at(-1).flaky, true)
+})
+
+test('抖动提示写进 nudge', () => {
+  const t = nudgeText({ pairs: [{ failed: 'read', ok: 'pwsh', flaky: true }], count: 0, cap: 30, atCap: false, nearCap: false, blocked: [] })
+  assert.ok(t.includes('网络抖动'))
+})
+
+test('接近 120 行会警告', () => {
+  const body = '# X\n\n## 硬事实\n- **a** —— 症状：b\n\n## 步骤\n' + Array.from({ length: 96 }, (_, i) => '- 行' + i).join('\n')
+  const r = validateBody(body)
+  assert.equal(r.ok, true)
+  assert.ok(r.warnings.some((w) => w.includes('接近')))
+})
+
+test('列表带行数', () => {
+  const sandbox = mkdtempSync(join(tmpdir(), 'skillforge-lines-'))
+  try {
+    writeTopic('lines-topic', { description: 'x' }, GOOD_BODY, { auto: true }, sandbox)
+    const t = listTopics(sandbox)[0]
+    assert.equal(typeof t.lines, 'number')
+    assert.ok(t.lines > 5)
+  } finally {
+    rmSync(sandbox, { recursive: true, force: true })
+  }
+})
+
 rmSync(home, { recursive: true, force: true })
 
 if (failures.length) {

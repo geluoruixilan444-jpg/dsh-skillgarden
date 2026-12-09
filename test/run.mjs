@@ -527,15 +527,24 @@ test('read 失败改用 grep 算换路线（定位 vs 读取拆开）', () => {
   assert.equal(s.pairs.at(-1).to, 'locate')
 })
 
-test('以 shell 成功收尾要提高门槛', () => {
+test('read 失败改用 bash 也算换路线（不再额外提高门槛）', () => {
   const tracker = createSignalTracker()
   const agent = { id: 'sh' }
   tracker.record(agent, 'read', true, 'no such file')
   tracker.record(agent, 'bash', false)
-  assert.equal(tracker.take(agent), null)
-  tracker.record(agent, 'read', true, 'no such file')
+  assert.ok(tracker.take(agent))
+})
+
+test('一次失败只配一次对，不会每个后续成功都重新提示', () => {
+  const tracker = createSignalTracker()
+  const agent = { id: 'once' }
+  tracker.record(agent, 'read', true, 'ENOENT')
   tracker.record(agent, 'bash', false)
   assert.ok(tracker.take(agent))
+  tracker.commit(agent)
+  tracker.record(agent, 'grep', false)
+  tracker.record(agent, 'web_fetch', false)
+  assert.equal(tracker.take(agent), null)
 })
 
 test('dropped 只认精确匹配或显式通配', () => {
@@ -680,7 +689,9 @@ test('slug 规则与宿主一致：拒 foo--bar / trailing-', () => {
 
 test('正文全文接口只认本机或同源', () => {
   assert.equal(isSameOriginOrLoopback(fakeReq('127.0.0.1:57312', { peer: '127.0.0.1' })), true)
-  assert.equal(isSameOriginOrLoopback(fakeReq('192.168.1.9:57312', { peer: '192.168.1.9' })), false)
+  // 手机用局域网地址看全文：同源 GET 不一定带 Origin，按对端放行
+  assert.equal(isSameOriginOrLoopback(fakeReq('192.168.1.9:57312', { peer: '192.168.1.9' })), true)
+  assert.equal(isSameOriginOrLoopback(fakeReq('192.168.1.9:57312', { peer: '203.0.113.5' })), false)
   assert.equal(isSameOriginOrLoopback(fakeReq('192.168.1.9:57312', { peer: '192.168.1.9', origin: 'http://192.168.1.9:57312' })), true)
   assert.equal(isSameOriginOrLoopback(fakeReq('192.168.1.9:57312', { peer: '192.168.1.9', origin: 'https://evil.example' })), false)
   // rebinding：域名当 Host，即使 Origin 同源也拒
@@ -970,6 +981,52 @@ test('PTC 子调用也进信号，提醒段关掉插值', async () => {
     else process.env.DSH_HOME = prev
     rmSync(sandbox, { recursive: true, force: true })
   }
+})
+
+
+test('屏蔽名单会拦住写入', () => {
+  const sandbox = mkdtempSync(join(tmpdir(), 'skillgarden-blocked-'))
+  const app = boot(sandbox)
+  try {
+    writeConfig({ blocked: ['nope'] }, sandbox)
+    const r = app.tools.skillgarden_save.execute({ slug: 'nope', create: true, description: 'x', body: GOOD_BODY, userConfirmed: true })
+    assert.equal(r.ok, false)
+    assert.equal(r.blocked, true)
+    assert.equal(existsSync(join(sandbox, 'skills', 'nope', 'SKILL.md')), false)
+  } finally {
+    app.done()
+    rmSync(sandbox, { recursive: true, force: true })
+  }
+})
+
+test('提示过一次没处理，隔一段会再提一次，最多两次', () => {
+  const tracker = createSignalTracker()
+  const agent = { id: 'remind' }
+  const quiet = (n) => { for (let i = 0; i < n; i++) tracker.record(agent, 'noop_tool', false) }
+  tracker.record(agent, 'read', true, 'ENOENT')
+  tracker.record(agent, 'bash', false)
+  assert.ok(tracker.take(agent))
+  tracker.commit(agent)
+  assert.equal(tracker.take(agent), null)
+  quiet(8)
+  const again = tracker.take(agent)
+  assert.ok(again && again.reminder === true, '应该再提一次')
+  tracker.commit(agent)
+  quiet(8)
+  const third = tracker.take(agent)
+  assert.ok(third && third.reminder === true, '第二次提醒')
+  tracker.commit(agent)
+  quiet(8)
+  assert.equal(tracker.take(agent), null, '最多两次')
+  tracker.consume(agent)
+})
+
+test('read 失败改用 bash cat 现在也会提示（去掉 shell 门槛）', () => {
+  const tracker = createSignalTracker()
+  const agent = { id: 'shellok' }
+  tracker.record(agent, 'read_file', true, 'ENOENT')
+  tracker.record(agent, 'bash', false, '', 'cat a.md')
+  assert.ok(tracker.take(agent))
 })
 
 let passed = 0

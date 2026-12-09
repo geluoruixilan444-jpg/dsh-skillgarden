@@ -174,6 +174,7 @@ export function apply(ctx) {
           cap: cap.cap,
           atCap: cap.atCap,
           nearCap: cap.nearCap,
+          reminder: signal.reminder === true,
           blocked: cfg.blocked,
         }),
       }
@@ -275,6 +276,15 @@ export function apply(ctx) {
       if (!isValidSlug(slug)) return { message: '主题名不合法：' + slug + '（只能 a-z0-9- ，最多 64 字）', ok: false }
 
       const existing = readTopic(slug)
+      // 屏蔽名单是真的闸，不只是提示词偏好：用户说过这类经验别再提，就不写。
+      const blockedCfg = readConfig()
+      if (blockedCfg.blocked.includes(slug)) {
+        return {
+          ok: false,
+          blocked: true,
+          message: '【' + slug + '】在屏蔽名单里：用户说过这类经验不要再提。要写先让用户在设置页「技能花园」里把它从屏蔽名单删掉。',
+        }
+      }
       // 手写 skill 默认不接管：文件在、frontmatter 里没有 x-skillgarden 标记 → 拒写。
       if (existing && !existing.managed && args.adopt !== true) {
         return {
@@ -564,13 +574,18 @@ export function isSameOriginOrLoopback(req) {
   if (!isIpLiteralHost(host)) return false
   if (/^localhost(?::\d+)?$/i.test(host) && !isLoopbackPeer(req)) return false
   if (isLoopbackPeer(req)) return true
+  // 带 Origin 的必须先同源（挡住跨站页面借道局域网地址来读）。
   const origin = req.headers.origin
-  if (!origin) return false
-  try {
-    return new URL(origin).host === host
-  } catch {
-    return false
+  if (origin) {
+    try {
+      return new URL(origin).host === host
+    } catch {
+      return false
+    }
   }
+  // 手机用局域网地址打开面板时，同源 GET 常常不带 Origin；以前要求必须有 Origin，
+  // 结果手机上「看全文」永远 403、停在"读取中…"。没 Origin 的只读 GET 按对端放行。
+  return isPrivatePeer(req)
 }
 
 // 改状态的接口（恢复、开关、屏蔽名单）：必须是同源请求。
@@ -608,6 +623,7 @@ async function handleWeb(req, res) {
         cap: cap.cap,
         atCap: cap.atCap,
         nearCap: cap.nearCap,
+        warn: cfg.warn,
         // 绝对路径只给本机：手机用局域网地址打开时，同 WiFi 的别人也能 GET /state.json。
         // 主题名他们能猜到也不值钱，但把这台机器的目录结构发出去没有必要。
         skillsDir: isLoopbackPeer(req) ? paths().skillsDir : undefined,

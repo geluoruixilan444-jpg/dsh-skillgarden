@@ -163,8 +163,13 @@ window.__ModuleLoader__.load({
               return next
             })
           } else if (data && data.error) {
+            // 不然正文区一直停在"读取中…"，看起来像卡死了。
             setError(data.error)
+            setOpenSlug(null)
           }
+        }).catch(function (error) {
+          setError('读全文失败：' + String((error && error.message) || error))
+          setOpenSlug(null)
         })
       }
 
@@ -215,7 +220,7 @@ window.__ModuleLoader__.load({
           h('div', { style: S.meter }, h('div', { style: { width: pct + '%', height: '100%', background: count >= cap ? '#dc2626' : '#059669' } })),
           count >= cap
             ? h('div', { style: { ...S.warn, marginTop: '8px' } }, '到上限了：再加主题前，先删一个，或让模型把它并进已有主题。')
-            : count >= Math.round(cap * 0.8)
+            : (typeof state.nearCap === 'boolean' ? state.nearCap : count >= Math.round(cap * 0.8))
               ? h('div', { style: { ...S.warn, marginTop: '8px' } }, '快满了：能并进已有主题的就别新建。')
               : null,
         ),

@@ -13,9 +13,9 @@
 import { createSignalTracker } from './lib/detect.js'
 import { nudgeText, SECTION_NAME, SECTION_ORDER } from './lib/prompt.js'
 import { scanSecrets } from './lib/secrets.js'
-import { validateBody, checkMerge } from './lib/template.js'
+import { validateBody, checkMerge, assignFactIds } from './lib/template.js'
 import {
-  readConfig, writeConfig, listTopics, readTopic, writeTopic, removeTopic,
+  readConfig, readConfigCached, writeConfig, listTopics, readTopic, writeTopic, removeTopic,
   capState, isValidSlug, paths, listTrash, restoreTopic, recentLog,
 } from './lib/store.js'
 
@@ -40,6 +40,53 @@ function errorDetail(result) {
 
 const signals = createSignalTracker()
 let lastAgent = null
+
+// 调用对象的摘要：命令 / URL / 路径 / 查询词的前 60 字。
+// 只记工具名时，模型分不清"失败那次和成功那次是不是同一件事"。
+const BRIEF_KEYS = ['command', 'script_path', 'url', 'file_path', 'path', 'file', 'query', 'slug', 'name', 'pattern', 'glob', 'prompt', 'nodeId', 'id']
+
+function briefOf(exec) {
+  const args = exec && (exec.args || exec.input || exec.arguments)
+  if (!args || typeof args !== 'object') return ''
+  const flat = (v) => String(v).replace(/\s+/g, ' ').trim().slice(0, 60)
+  for (const key of BRIEF_KEYS) {
+    const value = args[key]
+    if (typeof value === 'string' && value.trim()) return flat(value)
+  }
+  const keys = Object.keys(args)
+  if (!keys.length) return ''
+  try {
+    return flat(String(JSON.stringify(args)))
+  } catch {
+    return keys.slice(0, 3).join(',')
+  }
+}
+
+// 主题名/说明的粗略相似度，用来说"这个跟已有主题像不像，会不会其实该并进去"。
+function bigrams(text) {
+  const s = String(text).toLowerCase().replace(/[^a-z0-9\u4e00-\u9fa5]+/g, '')
+  const out = new Set()
+  for (let i = 0; i < s.length - 1; i++) out.add(s.slice(i, i + 2))
+  return out
+}
+
+function diceOf(a, b) {
+  if (!a.size || !b.size) return 0
+  let shared = 0
+  for (const g of a) if (b.has(g)) shared++
+  return (2 * shared) / (a.size + b.size)
+}
+
+function nearbyTopics(slug, description) {
+  const mine = bigrams(slug + ' ' + description)
+  return listTopics()
+    .filter((t) => t.auto && t.slug !== slug)
+    .map((t) => ({ topic: t, score: diceOf(mine, bigrams(t.slug + ' ' + t.description)) }))
+    .filter((x) => x.score >= 0.34)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 3)
+    .map((x) => x.topic)
+}
 
 function text() {
   return { schema: { type: 'json' }, render: (_args, v) => [{ type: 'text', text: v.message }] }
@@ -68,7 +115,12 @@ export function apply(ctx) {
     try {
       if (!exec || !exec.agent) return decision
       if (exec.parent !== undefined) return decision
-      signals.record(exec.agent, String(exec.name), result && result.isError === true, errorDetail(result))
+      const tool = String(exec.name || '')
+      if (!tool) return decision
+      // 花园自己的工具永远成功，记进来只会平白多出一对"某某 → skillgarden_save"。
+      if (tool.startsWith('skillgarden_')) return decision
+      const families = readConfigCached().families
+      signals.record(exec.agent, tool, result && result.isError === true, errorDetail(result), briefOf(exec), families)
     } catch (error) {
       logger.warn('[dsh-skillgarden] 信号记录失败: ' + (error && error.message))
     }
@@ -185,7 +237,7 @@ export function apply(ctx) {
 
   register('skillgarden_save', () => ({
     name: 'skillgarden_save',
-    description: '把一个主题 skill 的正文写回磁盘（新建或合并）。只传 body，frontmatter 由插件补。会做三道闸：强制模板（必须有 ## 硬事实 和 ## 步骤）、合并校验（旧硬事实要么还在，要么列进 dropped 说明为什么删）、凭证扫描（命中 token/密码/内网地址直接拒写）。写之前必须先问过用户。',
+    description: '把一个主题 skill 的正文写回磁盘（新建或合并）。只传 body，frontmatter 由插件补。会做四道闸：写前先问（没带 userConfirmed:true 直接拒写）、强制模板（必须有 ## 硬事实 和 ## 步骤）、合并校验（旧硬事实要么还在，要么列进 dropped 说明为什么删）、凭证扫描（命中 token/密码直接拒写）。**写之前必须先问过用户**：没带 userConfirmed:true 会被直接拒写并返回一句问用户的话。',
     parameters: params({
       slug: { type: 'string', description: '主题名（a-z0-9-）；新建时就是新名字' },
       description: { type: 'string', description: '一句话说明：什么任务该加载这个 skill' },
@@ -196,7 +248,7 @@ export function apply(ctx) {
       adopt: { type: 'boolean', description: '可选。目标是手写 skill 时，传 true 表示接管（会写入 x-skillgarden 标记）；不传则拒写' },
       replace: { type: 'boolean', description: '可选。旧正文不合模板、抽不到旧事实时，传 true 表示整篇重写并放弃合并校验' },
       allowLines: { type: 'string', description: '可选。凭证扫描放行的行号（1 起，逗号分隔），只给"这就是示例"的行用' },
-      userConfirmed: { type: 'boolean', description: '可选。用户是否已经确认要写；会记进日志，方便回溯哪条没问过就写了' },
+      userConfirmed: { type: 'boolean', description: '必填。只有用户明确说过要写（或已经同意）时才传 true；不传会被拒写。' },
     }),
     output: text(),
     execute(args, exec) {
@@ -243,6 +295,10 @@ export function apply(ctx) {
       const shape = validateBody(body)
       if (!shape.ok) return { message: '模板不合格：\n- ' + shape.errors.join('\n- '), ok: false }
 
+      // 给每条硬事实补稳定 id（模型不用自己编，复制旧行时它跟着走）。
+      // 没有 id 时，合并校验只能靠"加粗词/前 24 字"当锚点，一改措辞就断。
+      const finalBody = assignFactIds(body)
+
       if (existing) {
         // 旧正文本身不合模板（没有 ## 硬事实）时，checkMerge 会抽到 0 条旧事实 —— 等于放行任何覆盖。
         const oldShape = validateBody(existing.body)
@@ -255,36 +311,56 @@ export function apply(ctx) {
         }
         const droppedRaw = String((args && args.dropped) || '')
         const dropped = (droppedRaw.includes('\n') ? droppedRaw.split(/\r?\n/) : droppedRaw.split('|')).map((s) => s.trim()).filter(Boolean)
-        const merge = oldShape.ok ? checkMerge(existing.body, body, dropped) : { ok: true, missing: [] }
+        const merge = oldShape.ok ? checkMerge(existing.body, finalBody, dropped) : { ok: true, missing: [] }
         if (!merge.ok) {
-          const lost = merge.missing.map((m) => '"' + m.key + '"').join('、')
+          const lost = merge.missing.map((m) => '"' + m.key + '"' + (m.id ? '（id ' + m.id + '）' : '')).join('、')
           return {
-            message: '合并校验没过：这些旧的硬事实在新正文里找不到，也没列进 dropped——' + lost + '。要么把它们保留，要么在 dropped 里写清楚为什么删。',
+            message: '合并校验没过：这些旧的硬事实在新正文里找不到，也没列进 dropped——' + lost + '。\n'
+              + '如果那条事实其实还在、只是换了说法：把原来那行末尾的 <!-- f:id --> 一起抄到新行里，就算它还在。\n'
+              + '真的要删，就在 dropped 里写"旧锚点|为什么删"。',
             ok: false,
             missing: merge.missing,
           }
         }
       }
 
+      // 硬闸：没说自己问过用户，就不写。
+      // 以前 userConfirmed 只是记进日志——approval 全关的机器上，模型顺手一写没人拦，
+      // 日志只能事后审计。放在所有校验之后：模型可以先把正文验到合格，再问用户。
+      if (args.userConfirmed !== true) {
+        const ask = '要不要把这条经验并进《' + slug + '》？下次遇到同样的坑能直接绕开。'
+        return {
+          ok: false,
+          needsConfirm: true,
+          askUser: ask,
+          message: '正文过了校验，但没有带 userConfirmed:true，所以没写盘。\n把下面这句原样问给用户，用户同意后再带 userConfirmed:true 调一次：\n「' + ask + '」\n用户说不用就到此为止，不要写。',
+        }
+      }
+
+      const agent = (exec && exec.agent) || lastAgent
       const written = writeTopic(slug, {
         description: (args && args.description) || (existing && existing.data.description) || '',
         whenToUse: (args && args.whenToUse) || (existing && existing.data.whenToUse) || '',
-      }, body, {
+      }, finalBody, {
         auto: true,
         extras: (existing && existing.extras) || [],
         keepName: (existing && existing.data && existing.data.name) || undefined,
         adopt: args.adopt === true,
         userConfirmed: args.userConfirmed === true,
         action: existing ? 'merge' : 'create',
+        signals: signals.peek(agent),
       })
 
       // exec.agent 与 lastAgent 可能不是同一个实例，两个都清，避免"装了但从来不提醒"。
       if (exec && exec.agent) signals.consume(exec.agent)
       if (lastAgent) signals.consume(lastAgent)
       const after = capState()
+      // 新建时顺手比一下已有主题：很多"新主题"其实是旧主题该长大的一块。
+      const nearby = existing ? [] : nearbyTopics(slug, String((args && args.description) || ''))
       return {
         message: (existing ? '已并入【' + slug + '】' : '已新建【' + slug + '】') + '：' + written.file + '\n花园主题数 ' + after.count + '/' + after.cap +
-          (args.userConfirmed === true ? '' : '\n注意：这次没有带 userConfirmed:true —— 如果没问过用户就写了，日志里会留痕。') +
+          (!existing && nearby.length ? '\n这几个主题跟它像，下次该并进去而不是另开：' + nearby.map((t) => t.slug).join('、') : '') +
+          (!existing && after.nearCap && !after.atCap ? '\n已经 ' + after.count + '/' + after.cap + ' 了：下一个任务先看能不能并进已有主题。' : '') +
           (secret.warnings.length ? '\n提醒（不拦）：' + secret.warnings.map((h) => '第 ' + h.line + ' 行 ' + h.label).join('、') : '') +
           (shape.warnings.length ? '\n提醒：' + shape.warnings.join('；') : ''),
         ok: true,
@@ -292,6 +368,7 @@ export function apply(ctx) {
         slug,
         count: after.count,
         cap: after.cap,
+        nearby: nearby.map((t) => t.slug),
         warnings: shape.warnings,
       }
     },
@@ -348,6 +425,10 @@ function json(res, status, value) {
 
 // 只读全文的接口收得更紧：本机直连，或同源（手机用局域网地址打开 GUI）。
 // 同一 WiFi 下的其它设备不该能读到所有 skill 正文。
+export function isLoopbackHost(host) {
+  return /^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i.test(String(host || ''))
+}
+
 export function isSameOriginOrLoopback(req) {
   const host = String(req.headers.host || '')
   const origin = req.headers.origin
@@ -358,13 +439,13 @@ export function isSameOriginOrLoopback(req) {
       return false
     }
   }
-  return /^(127\.0\.0\.1|localhost|\[::1\])/.test(host.split(':')[0])
+  return isLoopbackHost(host)
 }
 
 export function isLocalRequest(req) {
   const host = String(req.headers.host || '')
   const hostname = host.split(':')[0]
-  const loopback = hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '[::1]'
+  const loopback = isLoopbackHost(host)
   const origin = req.headers.origin
   // 带 Origin 的请求（跨站 POST 一定带）：只认同源。
   // 手机用局域网地址打开 GUI 时，Origin 也是那个局域网地址，这里放行。
@@ -397,7 +478,9 @@ async function handleWeb(req, res) {
         cap: cap.cap,
         atCap: cap.atCap,
         nearCap: cap.nearCap,
-        skillsDir: paths().skillsDir,
+        // 绝对路径只给本机：手机用局域网地址打开时，同 WiFi 的别人也能 GET /state.json。
+        // 主题名他们能猜到也不值钱，但把这台机器的目录结构发出去没有必要。
+        skillsDir: isLoopbackHost(req.headers.host) ? paths().skillsDir : undefined,
         trash: listTrash(),
         log: recentLog(10),
       })

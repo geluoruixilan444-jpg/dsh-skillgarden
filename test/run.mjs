@@ -3,12 +3,12 @@ import { mkdtempSync, rmSync, existsSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { parseFrontmatter, stringifyFrontmatter, validateBody, checkMerge, factsOf, factKey } from '../lib/template.js'
+import { parseFrontmatter, stringifyFrontmatter, validateBody, checkMerge, factsOf, factKey, assignFactIds, factId, stripFactId } from '../lib/template.js'
 import { scanSecrets } from '../lib/secrets.js'
 import { readConfig, writeConfig, listTopics, readTopic, writeTopic, removeTopic, capState, listTrash, restoreTopic, recentLog, appendLog, isValidSlug } from '../lib/store.js'
 import { createSignalTracker } from '../lib/detect.js'
 import { nudgeText } from '../lib/prompt.js'
-import { apply, isLocalRequest, isSameOriginOrLoopback } from '../index.js'
+import { apply, isLocalRequest, isSameOriginOrLoopback, isLoopbackHost } from '../index.js'
 import { mkdirSync, writeFileSync } from 'node:fs'
 
 const queue = []
@@ -226,22 +226,22 @@ test('execute 级：拒 token、能存、合并拦丢事实', () => {
     const save = tools.skillgarden_save
 
     const dirty = save.execute({
-      slug: 'video-watching', create: true, description: '看视频',
+      slug: 'video-watching', create: true, description: '看视频', userConfirmed: true,
       body: GOOD_BODY + '\n跑之前先 export NPM_TOKEN=npm_TestTestTestTestTestTestTestTestTest\n',
     })
     assert.equal(dirty.ok, false)
     assert.ok(dirty.message.includes('拒写'))
 
-    const first = save.execute({ slug: 'video-watching', create: true, description: '看视频', whenToUse: '要判断画面', body: GOOD_BODY })
+    const first = save.execute({ slug: 'video-watching', create: true, description: '看视频', whenToUse: '要判断画面', body: GOOD_BODY, userConfirmed: true })
     assert.equal(first.ok, true)
     assert.equal(readTopic('video-watching', sandbox).data.description, '看视频')
 
-    const shrunk = save.execute({ slug: 'video-watching', body: GOOD_BODY.replace('- **抓不到 mp4** —— 症状：HTML 里搜不到 mp4，只有 72KB 的壳。\n', '') })
+    const shrunk = save.execute({ slug: 'video-watching', userConfirmed: true, body: GOOD_BODY.replace('- **抓不到 mp4** —— 症状：HTML 里搜不到 mp4，只有 72KB 的壳。\n', '') })
     assert.equal(shrunk.ok, false)
     assert.ok(shrunk.message.includes('合并校验'))
 
     const merged = save.execute({
-      slug: 'video-watching',
+      slug: 'video-watching', userConfirmed: true,
       body: GOOD_BODY + '\n- **B 站要 cookie** —— 症状：未登录只给 6 分钟试看。\n',
     })
     assert.equal(merged.ok, true)
@@ -384,6 +384,12 @@ test('HTTP 路由：state / topic / trash / restore / config', async () => {
     const restored = await call('/dsh-skillgarden/restore', 'POST', JSON.stringify({ file }))
     assert.equal(restored.status, 200)
     assert.equal(readTopic('route-topic', sandbox) !== null, true)
+
+    // 手机用局域网地址打开 GUI 时能读到主题名，但不该拿到这台机器的绝对路径。
+    const lanRes = { status: 0, payload: '', writeHead(s) { this.status = s }, end(t) { this.payload = String(t) } }
+    await handler({ url: '/dsh-skillgarden/state.json', method: 'GET', headers: { host: '192.168.1.9:57312' } }, lanRes)
+    assert.equal(lanRes.status, 200)
+    assert.equal(JSON.parse(lanRes.payload).skillsDir, undefined, '局域网请求不给绝对路径')
 
     const crossRes = { status: 0, payload: '', writeHead(s) { this.status = s }, end(t) { this.payload = String(t) } }
     await handler(
@@ -566,7 +572,7 @@ test('手写 skill 默认拒绝覆盖，adopt 才接管', () => {
     assert.equal(denied.needsAdopt, true)
     assert.ok(readTopic('video-watching', sandbox).text.includes('我手写的'))
 
-    const adopted = tools.skillgarden_save.execute({ slug: 'video-watching', description: '接管了', body: GOOD_BODY, adopt: true })
+    const adopted = tools.skillgarden_save.execute({ slug: 'video-watching', description: '接管了', body: GOOD_BODY, adopt: true, userConfirmed: true })
     assert.equal(adopted.ok, true)
     assert.equal(readTopic('video-watching', sandbox).managed, true)
   } finally {
@@ -598,7 +604,7 @@ test('旧正文不合模板时必须 replace 才重写', () => {
     assert.equal(blocked.ok, false)
     assert.equal(blocked.needsReplace, true)
 
-    const forced = tools.skillgarden_save.execute({ slug: 'old-shape', body: GOOD_BODY, replace: true })
+    const forced = tools.skillgarden_save.execute({ slug: 'old-shape', body: GOOD_BODY, replace: true, userConfirmed: true })
     assert.equal(forced.ok, true)
   } finally {
     if (prev === undefined) delete process.env.DSH_HOME
@@ -645,6 +651,144 @@ test('删除主题后不留空目录', () => {
     writeTopic('empty-after', { description: 'x' }, GOOD_BODY, { auto: true }, sandbox)
     removeTopic('empty-after', sandbox)
     assert.equal(existsSync(join(sandbox, 'skills', 'empty-after')), false)
+  } finally {
+    rmSync(sandbox, { recursive: true, force: true })
+  }
+})
+
+
+// ---------- 0.5.0：写前硬闸、事实 id、对象摘要 ----------
+function boot(sandbox) {
+  const prev = process.env.DSH_HOME
+  process.env.DSH_HOME = sandbox
+  const tools = {}
+  apply({
+    logger: { warn() {}, error() {} },
+    on() {},
+    inject(names, fn) {
+      if (names.includes('webServer')) fn({ webServer: { register() {} }, effect: (f) => f() })
+      else fn()
+    },
+    effect(fn) { return fn() },
+    tools: { register(t) { tools[t.name] = t } },
+  })
+  return {
+    tools,
+    done() {
+      if (prev === undefined) delete process.env.DSH_HOME
+      else process.env.DSH_HOME = prev
+    },
+  }
+}
+
+test('没带 userConfirmed 就拒写，一个字节都不落', () => {
+  const sandbox = mkdtempSync(join(tmpdir(), 'skillgarden-gate-'))
+  const app = boot(sandbox)
+  try {
+    const r = app.tools.skillgarden_save.execute({ slug: 'gated', create: true, description: 'x', body: GOOD_BODY })
+    assert.equal(r.ok, false)
+    assert.equal(r.needsConfirm, true)
+    assert.ok(r.askUser.includes('gated'))
+    assert.equal(existsSync(join(sandbox, 'skills', 'gated', 'SKILL.md')), false)
+
+    const written = app.tools.skillgarden_save.execute({ slug: 'gated', create: true, description: 'x', body: GOOD_BODY, userConfirmed: true })
+    assert.equal(written.ok, true)
+  } finally {
+    app.done()
+    rmSync(sandbox, { recursive: true, force: true })
+  }
+})
+
+test('事实自动补稳定 id，写进文件也带着', () => {
+  const withIds = assignFactIds(GOOD_BODY)
+  const facts = factsOf(withIds)
+  assert.equal(facts.length, 2)
+  for (const f of facts) assert.ok(/^[0-9a-z]{6}$/.test(factId(f)), '每条都要有 id：' + f)
+  // 已经是 id 的行不重复加
+  assert.equal(assignFactIds(withIds), withIds)
+  // 锚点不受 id 注释影响
+  assert.equal(factKey(facts[0]), '网页版要登录')
+  assert.equal(stripFactId(facts[0]).includes('<!--'), false)
+})
+
+test('重写措辞但带着 id，仍算这条事实还在', () => {
+  const withIds = assignFactIds(GOOD_BODY)
+  const old = factsOf(withIds)[0]
+  const id = factId(old)
+  // 结论改写成完全不同的说法，只把 id 抄下来
+  const reworded = withIds.replace(old, '**网站要登录才能播** —— 症状：播放器一直转圈。 <!-- f:' + id + ' -->')
+  const r = checkMerge(withIds, reworded)
+  assert.equal(r.ok, true)
+})
+
+test('措辞改了又丢了 id，仍然要被合并校验拦住', () => {
+  const withIds = assignFactIds(GOOD_BODY)
+  const old = factsOf(withIds)[0]
+  const dropped = withIds.replace(old, '**网站要登录才能播** —— 症状：播放器一直转圈。')
+  const r = checkMerge(withIds, dropped)
+  assert.equal(r.ok, false)
+  assert.equal(r.missing[0].key, '网页版要登录')
+})
+
+test('信号带上对象摘要，模型才有判断材料', () => {
+  const tracker = createSignalTracker()
+  const agent = { id: 'brief' }
+  tracker.record(agent, 'bash', true, 'command failed', 'git clone https://example.com/x')
+  tracker.record(agent, 'read', false, '', 'README.md')
+  const signal = tracker.take(agent)
+  assert.equal(signal.pairs[0].failedBrief, 'git clone https://example.com/x')
+  assert.equal(signal.pairs[0].okBrief, 'README.md')
+  const text = nudgeText({ pairs: signal.pairs, count: 1, cap: 30 })
+  assert.ok(text.includes('bash(git clone'))
+  assert.ok(text.includes('read(README.md)'))
+  assert.ok(text.includes('同一件事'), '要提醒先看两边是不是同一件事')
+})
+
+test('提示过的旧信号不再堆着重复出现', () => {
+  const tracker = createSignalTracker()
+  const agent = { id: 'stale' }
+  tracker.record(agent, 'bash', true, '', 'curl a')
+  tracker.record(agent, 'read', false, '', 'a.md')
+  tracker.commit(agent) // 提示过、模型判断不值得存
+  assert.equal(tracker.take(agent), null)
+  // 之后又踩了 3 次坑才允许再提，而且只提新的那对
+  tracker.record(agent, 'bash', true, '', 'curl b')
+  tracker.record(agent, 'bash', true, '', 'curl b')
+  tracker.record(agent, 'bash', true, '', 'curl b')
+  tracker.record(agent, 'web_fetch', false, '', 'https://b.example')
+  const again = tracker.take(agent)
+  assert.ok(again)
+  assert.equal(again.pairs.length, 1)
+  assert.equal(again.pairs[0].failedBrief, 'curl b')
+  assert.equal(again.pairs[0].okBrief, 'https://b.example')
+})
+
+test('能力族可以在 config 里覆盖', () => {
+  const tracker = createSignalTracker()
+  const agent = { id: 'fam' }
+  const overrides = { job_output: 'read' }
+  // job_output 正则里带 job → shell 族；覆盖成 read 之后，和 read 成功算同族，不出信号
+  tracker.record(agent, 'job_output', true, '', '', overrides)
+  tracker.record(agent, 'read', false, '', '', overrides)
+  assert.equal(tracker.take(agent), null)
+})
+
+test('本机回环判定', () => {
+  assert.equal(isLoopbackHost('127.0.0.1:57312'), true)
+  assert.equal(isLoopbackHost('localhost:1'), true)
+  assert.equal(isLoopbackHost('[::1]:57312'), true)
+  assert.equal(isLoopbackHost('192.168.1.9:57312'), false)
+})
+
+test('回收站里 slug 末尾带数字也能恢复', () => {
+  const sandbox = mkdtempSync(join(tmpdir(), 'skillgarden-digits-'))
+  try {
+    writeTopic('topic-2', { description: '带数字的名字' }, GOOD_BODY, { auto: true }, sandbox)
+    const gone = removeTopic('topic-2', sandbox)
+    const file = gone.trash.split(/[\\/]/).pop()
+    assert.equal(listTrash(sandbox)[0].slug, 'topic-2')
+    assert.equal(restoreTopic(file, sandbox).slug, 'topic-2')
+    assert.notEqual(readTopic('topic-2', sandbox), null)
   } finally {
     rmSync(sandbox, { recursive: true, force: true })
   }

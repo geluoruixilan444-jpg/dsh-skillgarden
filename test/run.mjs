@@ -151,18 +151,18 @@ test('失败后换工具成功才算信号', () => {
   tracker.record(agent, 'read', true)
   tracker.record(agent, 'read', false)
   assert.equal(tracker.take(agent), null)
-  tracker.record(agent, 'pwsh', false)
+  tracker.record(agent, 'grep', false)
   const signal = tracker.take(agent)
   assert.ok(signal)
   assert.equal(signal.pairs.at(-1).failed, 'read')
-  assert.equal(signal.pairs.at(-1).ok, 'pwsh')
+  assert.equal(signal.pairs.at(-1).ok, 'grep')
 })
 
 test('提示过之后不重复催', () => {
   const tracker = createSignalTracker()
   const agent = { id: 'b' }
   tracker.record(agent, 'read', true)
-  tracker.record(agent, 'pwsh', false)
+  tracker.record(agent, 'grep', false)
   assert.ok(tracker.take(agent))
   assert.equal(tracker.take(agent), null)
 })
@@ -171,7 +171,7 @@ test('写进 skill 后重置', () => {
   const tracker = createSignalTracker()
   const agent = { id: 'c' }
   tracker.record(agent, 'read', true)
-  tracker.record(agent, 'pwsh', false)
+  tracker.record(agent, 'grep', false)
   tracker.take(agent)
   tracker.consume(agent)
   assert.equal(tracker.take(agent), null)
@@ -275,7 +275,7 @@ test('HTTP 只认 loopback 同源', () => {
   assert.equal(isLocalRequest({ headers: { host: '127.0.0.1:57312' } }), true)
   assert.equal(isLocalRequest({ headers: { host: '127.0.0.1:57312', origin: 'http://127.0.0.1:57312' } }), true)
   assert.equal(isLocalRequest({ headers: { host: '127.0.0.1:57312', origin: 'https://evil.example' } }), false)
-  assert.equal(isLocalRequest({ headers: { host: '192.168.1.9:57312' } }), false)
+  assert.equal(isLocalRequest({ headers: { host: '192.168.1.9:57312' } }), true)
   assert.equal(isLocalRequest({ headers: { host: 'dsh.example.com' } }), false)
 })
 
@@ -473,11 +473,75 @@ test('同族工具之间不算换路线', () => {
   const tracker = createSignalTracker()
   const agent = { id: 'fam' }
   tracker.record(agent, 'read', true, 'no such file')
-  tracker.record(agent, 'glob', false)
+  tracker.record(agent, 'ops_inspect_local_file', false)
   assert.equal(tracker.take(agent), null)
-  tracker.record(agent, 'bash', true, 'command failed')
-  tracker.record(agent, 'read', false)
+})
+
+test('read 失败改用 grep 算换路线（定位 vs 读取拆开）', () => {
+  const tracker = createSignalTracker()
+  const agent = { id: 'loc' }
+  tracker.record(agent, 'read', true, 'no such file')
+  tracker.record(agent, 'grep', false)
+  const s = tracker.take(agent)
+  assert.ok(s)
+  assert.equal(s.pairs.at(-1).from, 'read')
+  assert.equal(s.pairs.at(-1).to, 'locate')
+})
+
+test('以 shell 成功收尾要提高门槛', () => {
+  const tracker = createSignalTracker()
+  const agent = { id: 'sh' }
+  tracker.record(agent, 'read', true, 'no such file')
+  tracker.record(agent, 'bash', false)
+  assert.equal(tracker.take(agent), null)
+  tracker.record(agent, 'read', true, 'no such file')
+  tracker.record(agent, 'bash', false)
   assert.ok(tracker.take(agent))
+})
+
+test('dropped 只认精确匹配或显式通配', () => {
+  const next = GOOD_BODY.replace('- **网页版要登录** —— 症状：播放器永远停在「视频数据加载中」。\n', '')
+  assert.equal(checkMerge(GOOD_BODY, next, ['网页']).ok, false, '子串不能豁免')
+  assert.equal(checkMerge(GOOD_BODY, next, ['网页版要登录']).ok, true)
+  assert.equal(checkMerge(GOOD_BODY, next, ['网页版*']).ok, true)
+  assert.equal(checkMerge(GOOD_BODY, next, ['*']).ok, true)
+})
+
+test('不认识的 frontmatter 键原样保留', () => {
+  const sandbox = mkdtempSync(join(tmpdir(), 'skillforge-extras-'))
+  try {
+    const src = [
+      '---',
+      'name: rich',
+      'description: 带额外键的 skill',
+      'allowed-tools:',
+      '  - read',
+      '  - grep',
+      'metadata:',
+      '  forge: other',
+      '---',
+      GOOD_BODY,
+    ].join('\n')
+    mkdirSync(join(sandbox, 'skills', 'rich'), { recursive: true })
+    writeFileSync(join(sandbox, 'skills', 'rich', 'SKILL.md'), src, 'utf8')
+    const before = readTopic('rich', sandbox)
+    assert.equal(before.extras.length >= 2, true)
+    writeTopic('rich', { description: '接管后' }, before.body, { auto: true, adopt: true, extras: before.extras }, sandbox)
+    const after = readTopic('rich', sandbox).text
+    assert.ok(after.includes('allowed-tools:'), 'allowed-tools 不能被吃掉')
+    assert.ok(after.includes('  - grep'))
+    assert.ok(after.includes('metadata:'))
+    assert.ok(after.includes('x-skillgarden: managed'))
+  } finally {
+    rmSync(sandbox, { recursive: true, force: true })
+  }
+})
+
+test('同源 LAN 放行、跨站拒绝', () => {
+  assert.equal(isLocalRequest({ headers: { host: '192.168.1.9:57312', origin: 'http://192.168.1.9:57312' } }), true)
+  assert.equal(isLocalRequest({ headers: { host: '192.168.1.9:57312' } }), true)
+  assert.equal(isLocalRequest({ headers: { host: '192.168.1.9:57312', origin: 'https://evil.example' } }), false)
+  assert.equal(isLocalRequest({ headers: { host: 'dsh.example.com' } }), false)
 })
 
 test('手写 skill 默认拒绝覆盖，adopt 才接管', () => {

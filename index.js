@@ -76,7 +76,12 @@ export function apply(ctx) {
   })
 
   if (typeof ctx.on === 'function') {
-    ctx.on('agent/disposed', (agent) => signals.clear(agent))
+    // 宿主 emit 的 payload 是 { agent }，不是 agent 本身。
+    ctx.on('agent/disposed', (payload) => {
+      const disposed = (payload && payload.agent) || payload
+      signals.clear(disposed)
+      if (disposed && lastAgent === disposed) lastAgent = null
+    })
   }
 
   // ---------- 提示：只在有信号时注入 ----------
@@ -243,7 +248,8 @@ export function apply(ctx) {
             needsReplace: true,
           }
         }
-        const dropped = String((args && args.dropped) || '').split('|').map((s) => s.trim()).filter(Boolean)
+        const droppedRaw = String((args && args.dropped) || '')
+        const dropped = (droppedRaw.includes('\n') ? droppedRaw.split(/\r?\n/) : droppedRaw.split('|')).map((s) => s.trim()).filter(Boolean)
         const merge = oldShape.ok ? checkMerge(existing.body, body, dropped) : { ok: true, missing: [] }
         if (!merge.ok) {
           const lost = merge.missing.map((m) => '"' + m.key + '"').join('、')
@@ -260,6 +266,7 @@ export function apply(ctx) {
         whenToUse: (args && args.whenToUse) || (existing && existing.data.whenToUse) || '',
       }, body, {
         auto: true,
+        extras: (existing && existing.extras) || [],
         adopt: args.adopt === true,
         userConfirmed: args.userConfirmed === true,
         action: existing ? 'merge' : 'create',
@@ -335,15 +342,20 @@ function json(res, status, value) {
 export function isLocalRequest(req) {
   const host = String(req.headers.host || '')
   const hostname = host.split(':')[0]
-  if (hostname !== '127.0.0.1' && hostname !== 'localhost' && hostname !== '[::1]') return false
+  const loopback = hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '[::1]'
   const origin = req.headers.origin
-  if (!origin) return true
-  try {
-    const o = new URL(origin)
-    return o.hostname === '127.0.0.1' || o.hostname === 'localhost' || o.hostname === '[::1]'
-  } catch {
-    return false
+  // 带 Origin 的请求（跨站 POST 一定带）：只认同源。
+  // 手机用局域网地址打开 GUI 时，Origin 也是那个局域网地址，这里放行。
+  if (origin) {
+    try {
+      return new URL(origin).host === host
+    } catch {
+      return false
+    }
   }
+  // 无 Origin 的 GET：本机直连放行；其余（局域网直接请求）也放行，
+  // 因为这些接口只读、不含凭证——挡死的代价是手机端面板整块坏掉。
+  return loopback || /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|\[::1\])/.test(hostname)
 }
 
 async function handleWeb(req, res) {

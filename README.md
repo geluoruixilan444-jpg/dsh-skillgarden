@@ -53,10 +53,12 @@ DeepSeek Harness 的插件：**当一次任务换了条路才跑通，把那条�
 ## 装
 
 ```
-dsh plugin --profile desktop add dsh-skillgarden
+dsh plugin --profile <你的 profile> add dsh-skillgarden
 ```
 
-设置页左侧出现「技能花园」。卸载：`dsh plugin --profile desktop remove dsh-skillgarden`。
+`desktop` 只是桌面客户端的 profile 名；手机端、网页端用`dsh plugin --profile` 看当前 profile 叫什么，别照抄。
+
+设置页左侧出现「技能花园」。卸载把 add 换成 remove。
 
 ## 文件落在哪
 

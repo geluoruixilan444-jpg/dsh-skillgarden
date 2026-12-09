@@ -91,12 +91,13 @@ export function apply(ctx) {
       const cfg = readConfig()
       if (!cfg.enabled) return assembled
       // context.agent 不在宿主公开类型里（dsh-agent 额外塞的）；context.scope 才是声明过的那个。
-      const agent = context && (context.agent || context.scope)
+      // 都取不到时退回 lastAgent —— 否则两处 key 不是同一实例，信号永远对不上。
+      const agent = (context && (context.agent || context.scope)) || lastAgent
       if (agent) lastAgent = agent
       const signal = signals.take(agent)
       if (!signal) return assembled
       const cap = capState()
-      assembled.sections.push({
+      const section = {
         name: SECTION_NAME,
         order: SECTION_ORDER,
         text: nudgeText({
@@ -107,7 +108,10 @@ export function apply(ctx) {
           nearCap: cap.nearCap,
           blocked: cfg.blocked,
         }),
-      })
+      }
+      assembled.sections.push(section)
+      // push 成功才算提示过。
+      signals.commit(agent)
     } catch (error) {
       logger.warn('[dsh-skillgarden] 提示注入失败: ' + (error && error.message))
     }
@@ -268,13 +272,15 @@ export function apply(ctx) {
       }, body, {
         auto: true,
         extras: (existing && existing.extras) || [],
+        keepName: (existing && existing.data && existing.data.name) || undefined,
         adopt: args.adopt === true,
         userConfirmed: args.userConfirmed === true,
         action: existing ? 'merge' : 'create',
       })
 
-      // 多代理并发时按 exec.agent 清信号；全局 lastAgent 只是兜底。
-      signals.consume((exec && exec.agent) || lastAgent)
+      // exec.agent 与 lastAgent 可能不是同一个实例，两个都清，避免"装了但从来不提醒"。
+      if (exec && exec.agent) signals.consume(exec.agent)
+      if (lastAgent) signals.consume(lastAgent)
       const after = capState()
       return {
         message: (existing ? '已并入【' + slug + '】' : '已新建【' + slug + '】') + '：' + written.file + '\n花园主题数 ' + after.count + '/' + after.cap +
@@ -340,6 +346,21 @@ function json(res, status, value) {
   res.end(JSON.stringify(value))
 }
 
+// 只读全文的接口收得更紧：本机直连，或同源（手机用局域网地址打开 GUI）。
+// 同一 WiFi 下的其它设备不该能读到所有 skill 正文。
+export function isSameOriginOrLoopback(req) {
+  const host = String(req.headers.host || '')
+  const origin = req.headers.origin
+  if (origin) {
+    try {
+      return new URL(origin).host === host
+    } catch {
+      return false
+    }
+  }
+  return /^(127\.0\.0\.1|localhost|\[::1\])/.test(host.split(':')[0])
+}
+
 export function isLocalRequest(req) {
   const host = String(req.headers.host || '')
   const hostname = host.split(':')[0]
@@ -382,6 +403,7 @@ async function handleWeb(req, res) {
       })
     }
     if (pathname === ROUTE + '/topic.json' && req.method === 'GET') {
+      if (!isSameOriginOrLoopback(req)) return json(res, 403, { error: 'loopback or same-origin only' })
       const slug = new URL(url, 'http://localhost').searchParams.get('slug') || ''
       const topic = readTopic(slug)
       if (!topic) return json(res, 404, { error: '没有这个主题：' + slug })

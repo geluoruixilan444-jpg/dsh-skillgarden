@@ -8,14 +8,13 @@ import { scanSecrets } from '../lib/secrets.js'
 import { readConfig, writeConfig, listTopics, readTopic, writeTopic, removeTopic, capState, listTrash, restoreTopic, recentLog, appendLog, isValidSlug } from '../lib/store.js'
 import { createSignalTracker } from '../lib/detect.js'
 import { nudgeText } from '../lib/prompt.js'
-import { apply, isLocalRequest } from '../index.js'
+import { apply, isLocalRequest, isSameOriginOrLoopback } from '../index.js'
 import { mkdirSync, writeFileSync } from 'node:fs'
 
-let passed = 0
-const failures = []
-function test(name, fn) {
-  try { fn(); passed++ } catch (error) { failures.push(name + ': ' + error.message) }
-}
+const queue = []
+// 只登记，最后统一 await 跑。同步 try/catch 收不住 async 测试的断言失败——
+// 以前那条 HTTP 路由测试返回的 promise 没人接，等于没跑。
+function test(name, fn) { queue.push([name, fn]) }
 
 const GOOD_BODY = [
   '# 视频观看方式',
@@ -164,6 +163,7 @@ test('提示过之后不重复催', () => {
   tracker.record(agent, 'read', true)
   tracker.record(agent, 'grep', false)
   assert.ok(tracker.take(agent))
+  tracker.commit(agent)
   assert.equal(tracker.take(agent), null)
 })
 
@@ -385,11 +385,12 @@ test('HTTP 路由：state / topic / trash / restore / config', async () => {
     assert.equal(restored.status, 200)
     assert.equal(readTopic('route-topic', sandbox) !== null, true)
 
-    const crossSite = await handler(
-      { url: '/dsh-skillgarden/state.json', method: 'GET', headers: { host: '127.0.0.1:1', origin: 'https://evil.example' } },
-      { status: 0, payload: '', writeHead(s) { this.status = s }, end(t) { this.payload = String(t) } },
-    ).then(() => 'ok')
-    assert.equal(crossSite, 'ok')
+    const crossRes = { status: 0, payload: '', writeHead(s) { this.status = s }, end(t) { this.payload = String(t) } }
+    await handler(
+      { url: '/dsh-skillgarden/state.json', method: 'GET', headers: { host: '127.0.0.1:57312', origin: 'https://evil.example' } },
+      crossRes,
+    )
+    assert.equal(crossRes.status, 403, '跨站必须 403')
   } finally {
     if (prev === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = prev
@@ -630,10 +631,40 @@ test('slug 规则与宿主一致：拒 foo--bar / trailing-', () => {
   assert.equal(isValidSlug('a'.repeat(65)), false)
 })
 
+
+test('正文全文接口只认本机或同源', () => {
+  assert.equal(isSameOriginOrLoopback({ headers: { host: '127.0.0.1:57312' } }), true)
+  assert.equal(isSameOriginOrLoopback({ headers: { host: '192.168.1.9:57312' } }), false)
+  assert.equal(isSameOriginOrLoopback({ headers: { host: '192.168.1.9:57312', origin: 'http://192.168.1.9:57312' } }), true)
+  assert.equal(isSameOriginOrLoopback({ headers: { host: '192.168.1.9:57312', origin: 'https://evil.example' } }), false)
+})
+
+test('删除主题后不留空目录', () => {
+  const sandbox = mkdtempSync(join(tmpdir(), 'skillforge-rmdir-'))
+  try {
+    writeTopic('empty-after', { description: 'x' }, GOOD_BODY, { auto: true }, sandbox)
+    removeTopic('empty-after', sandbox)
+    assert.equal(existsSync(join(sandbox, 'skills', 'empty-after')), false)
+  } finally {
+    rmSync(sandbox, { recursive: true, force: true })
+  }
+})
+
+let passed = 0
+const failures = []
+for (const [name, fn] of queue) {
+  try {
+    await fn()
+    passed++
+  } catch (error) {
+    failures.push(name + ': ' + ((error && error.message) || error))
+  }
+}
+
 rmSync(home, { recursive: true, force: true })
 
 if (failures.length) {
-  console.error('FAILED ' + failures.length + '/' + (passed + failures.length))
+  console.error('FAILED ' + failures.length + '/' + queue.length)
   for (const f of failures) console.error(' - ' + f)
   process.exit(1)
 }

@@ -77,11 +77,14 @@ window.__ModuleLoader__.load({
       )
     }
 
+    // writeText 是异步且可能被权限拒绝；同步返回 true 会骗出"已复制"。
     function copyText(t) {
       try {
-        if (navigator.clipboard && navigator.clipboard.writeText) { navigator.clipboard.writeText(t); return true }
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          return navigator.clipboard.writeText(t).then(function () { return true }, function () { return false })
+        }
       } catch (error) { /* 剪贴板被拒不算错 */ }
-      return false
+      return Promise.resolve(false)
     }
 
     function ago(iso) {
@@ -187,7 +190,7 @@ window.__ModuleLoader__.load({
           'div',
           { style: S.head },
           h('span', { style: S.title }, '技能花园'),
-          h('span', { style: { opacity: 0.5 } }, count + ' / ' + cap + ' 个主题'),
+          h('span', { style: { opacity: 0.5 } }, count + ' / ' + cap + ' 花园主题' + ((state && state.total > count) ? ' · 另有 ' + (state.total - count) + ' 个手写' : '')),
         ),
         h('div', { style: S.hint }, '踩过坑才跑通的经验，并进对应的主题 skill 里；写盘前会先问你。'),
         error ? h('div', { style: { ...S.err, marginBottom: '10px' } }, error) : null,
@@ -268,8 +271,10 @@ window.__ModuleLoader__.load({
                 style: S.btn,
                 onClick: function () {
                   if (!command) return
-                  setCopied(copyText(command))
-                  setTimeout(function () { setCopied(false) }, 1500)
+                  copyText(command).then(function (ok) {
+                    setCopied(ok)
+                    setTimeout(function () { setCopied(false) }, 1500)
+                  })
                 },
               },
               isCopied ? '已复制' : '复制口令',
